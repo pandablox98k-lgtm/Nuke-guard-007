@@ -518,6 +518,7 @@ cfg = load_config()
 def gcfg(guild_id: int) -> dict:
     g = cfg.setdefault(str(guild_id), {})
     g.setdefault("log_channel", None)
+    g.setdefault("mod_roles", [])   # role ids pinged in the threat feed when a human should check something
     g.setdefault("trusted", [])
     g.setdefault("enabled", str(guild_id) in ENABLED_GUILDS)  # OFF unless env says otherwise
     g.setdefault("locked", {})  # channel_id -> previous @everyone send_messages (None/True)
@@ -548,13 +549,13 @@ LIMIT_META = {
     "FLOOD_WINDOW": ("Flood window (seconds)", 2, 60),
     "DUP_LIMIT": ("Identical messages = spam", 2, 20),
     "DUP_WINDOW": ("Duplicate window (seconds)", 5, 300),
-    "INVITE_LIMIT": ("Invite messages before mute", 1, 20),
+    "INVITE_LIMIT": ("Invite messages before a threat issue", 1, 20),
     "INVITE_WINDOW": ("Invite window (seconds)", 5, 300),
     "JOIN_LIMIT": ("Joins that count as a raid", 3, 100),
     "JOIN_WINDOW": ("Join window (seconds)", 3, 120),
-    "MUTE_MINUTES": ("Auto-mute length (minutes)", 1, 40320),
+    "MUTE_MINUTES": ("Mute length for the Mute button and raid response (minutes)", 1, 40320),
     "NEW_ACCOUNT_DAYS": ("Flag accounts younger than (days)", 0, 90),
-    "WARN_MUTE_AT": ("Warnings before auto-mute (0 = off)", 0, 20),
+    "WARN_MUTE_AT": ("Warnings before moderators are pinged to review (0 = off)", 0, 20),
     "VERIFY_SECONDS": ("Verification game time (seconds)", 20, 300),
     "VERIFY_ATTEMPTS": ("Verification attempts before lockout", 1, 10),
     "VERIFY_COOLDOWN_MIN": ("Verification lockout (minutes)", 1, 120),
@@ -596,17 +597,28 @@ def get_log_channel(guild: discord.Guild):
     return ch or discord.utils.get(guild.text_channels, name=FALLBACK_LOG_CHANNEL)
 
 
-async def threat(guild, title, description, color=discord.Color.red(), user=None):
-    """Post a threat/action log embed to the designated channel."""
+def modping_roles(guild: discord.Guild) -> list:
+    """Roles to ping for review: the ones set with `modping add`, else any role literally named mod/moderator(s)."""
+    ids = gcfg(guild.id)["mod_roles"]
+    roles = [r for r in (guild.get_role(i) for i in ids) if r]
+    if not ids:
+        roles = [r for r in guild.roles if not r.is_default() and not r.managed
+                 and r.name.strip().lower() in ("mod", "mods", "moderator", "moderators")]
+    return roles
+
+
+async def threat(guild, title, description, color=discord.Color.red(), user=None, ping_mods=False,
+                 view=None, fallback_channel=None):
+    """Post a threat/action log embed to the designated channel. ping_mods=True also pings the moderator roles."""
     dashboard.record(guild.id, title, description)
     clean = lambda x: str(x).replace("*", "").replace("`", "")
     hist = gcfg(guild.id)["history"]
     hist.insert(0, {"t": int(time.time()), "title": clean(title)[:120], "text": clean(description)[:300]})
     del hist[200:]
     save_config()
-    ch = get_log_channel(guild)
+    ch = get_log_channel(guild) or fallback_channel
     if not ch:
-        return
+        return None
     embed = discord.Embed(
         title=title, description=description, color=color, timestamp=discord.utils.utcnow()
     )
@@ -614,10 +626,16 @@ async def threat(guild, title, description, color=discord.Color.red(), user=None
     if user:
         embed.set_footer(text=f"User ID: {user.id}")
         embed.set_thumbnail(url=user.display_avatar.url)
+    content, allowed = None, discord.AllowedMentions.none()
+    if ping_mods:
+        roles = modping_roles(guild)
+        if roles:
+            content = " ".join(r.mention for r in roles) + " 👮 **Moderators, please check this threat.**"
+            allowed = discord.AllowedMentions(roles=roles, users=False, everyone=False)
     try:
-        await ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        return await ch.send(content=content, embed=embed, allowed_mentions=allowed, **({"view": view} if view else {}))
     except discord.HTTPException:
-        pass
+        return None
 
 
 def prune(dq: deque, max_age: float, key=lambda x: x):
@@ -641,32 +659,130 @@ async def clear_user(member: discord.Member) -> int:
     return deleted
 
 
-async def punish(member: discord.Member, reason: str, trigger: str = ""):
-    """Mute, clear recent messages, and send a threat log."""
-    if member.is_timed_out():
-        await clear_user(member)
-        return
-    try:
-        mins = lim(member.guild.id, "MUTE_MINUTES")
-        await member.timeout(timedelta(minutes=mins), reason=f"Anti-raid: {reason}")
-        muted = f"Muted for {mins}m"
-    except discord.HTTPException:
-        muted = "⚠️ Could NOT mute (check role position/permissions)"
-    deleted = await clear_user(member)
-    desc = f"**User:** {member.mention} (`{member}`)\n**Action:** {muted}\n**Cleared:** {deleted} message(s)"
-    if trigger:
-        desc += f"\n**Trigger:** {trigger[:300]}"
-    await threat(member.guild, f"🛡️ Threat: {reason}", desc, user=member)
+# ---- moderator review issues (replaces automatic muting) ----
+ISSUE_BUTTONS = [
+    ("mute", "Mute", "🔇", discord.ButtonStyle.danger),
+    ("clear", "Clear msgs", "🧹", discord.ButtonStyle.secondary),
+    ("warn", "Warn", "⚠️", discord.ButtonStyle.secondary),
+    ("ban", "Ban", "🔨", discord.ButtonStyle.danger),
+    ("dismiss", "Dismiss", "✅", discord.ButtonStyle.success),
+]
+issue_last = {}  # (guild_id, user_id) -> time of the last open issue, so one spammer = one issue per 10 minutes
 
-    dq = punished[member.guild.id]
-    dq.append((time.time(), member.id))
+
+class ThreatButton(discord.ui.DynamicItem[discord.ui.Button], template=r"thr:(?P<act>[a-z]+):(?P<uid>[0-9]+)"):
+    """Buttons on a threat issue. The user id lives in the custom_id, so they keep working after restarts."""
+    def __init__(self, act: str, uid: int, label: str, emoji: str, style: discord.ButtonStyle):
+        super().__init__(discord.ui.Button(label=label, emoji=emoji, style=style, custom_id=f"thr:{act}:{uid}"))
+        self.act, self.uid = act, uid
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["act"], int(match["uid"]), item.label, item.emoji, item.style)
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        u, g = i.user, i.guild
+        if not g or not isinstance(u, discord.Member):
+            return False
+        if is_bot_owner(u) or u.id == g.owner_id:
+            return True
+        p = u.guild_permissions
+        ok = p.ban_members if self.act == "ban" else (p.moderate_members or p.manage_messages or p.administrator)
+        if not ok:
+            await i.response.send_message("❌ Only moderators can handle threat issues.", ephemeral=True)
+        return ok
+
+    async def callback(self, i: discord.Interaction):
+        g, actor, gid = i.guild, i.user, i.guild.id
+        m = g.get_member(self.uid)
+        if self.act in ("mute", "clear") and m is None:
+            return await i.response.send_message("That member isn't in the server any more.", ephemeral=True)
+        if m is not None and self.act in ("mute", "ban"):
+            owners = is_bot_owner(actor) or actor.id == g.owner_id
+            if m.id == g.owner_id or (not owners and m.top_role >= actor.top_role):
+                return await i.response.send_message("❌ That member's top role is equal to or higher than yours.", ephemeral=True)
+            if m.top_role >= g.me.top_role:
+                return await i.response.send_message("❌ That member's top role is equal to or higher than mine.", ephemeral=True)
+        try:
+            if self.act == "mute":
+                mins = lim(gid, "MUTE_MINUTES")
+                await m.timeout(timedelta(minutes=mins), reason=f"Threat issue handled by {actor}")
+                note = f"🔇 Muted for {mins}m"
+            elif self.act == "clear":
+                note = f"🧹 Cleared {await clear_user(m)} message(s)"
+            elif self.act == "warn":
+                w = gcfg(gid)["warns"].setdefault(str(self.uid), [])
+                w.append({"by": actor.id, "reason": "Threat issue", "ts": int(time.time())})
+                save_config()
+                note = f"⚠️ Warned (#{len(w)})"
+            elif self.act == "ban":
+                await g.ban(discord.Object(id=self.uid), reason=f"Threat issue handled by {actor}")
+                note = "🔨 Banned"
+            else:
+                note = "✅ Dismissed"
+        except discord.HTTPException as e:
+            return await i.response.send_message(f"❌ Discord refused: {e}", ephemeral=True)
+        e = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Threat issue")
+        e.color = discord.Color.green()
+        e.add_field(name="Handled", value=f"{note} by {actor.mention}", inline=False)
+        await i.response.edit_message(content=None, embed=e, view=None)
+        await threat(g, "🛠️ Moderator action", f"{actor.mention}: {note} — <@{self.uid}>", color=discord.Color.green())
+
+
+def issue_view(uid: int) -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    for act, label, emoji, style in ISSUE_BUTTONS:
+        v.add_item(ThreatButton(act, uid, label, emoji, style))
+    return v
+
+
+async def post_issue(member: discord.Member, title: str, desc: str, channel=None):
+    """Ask the moderators to check a member: ping them and attach the action buttons. No automatic punishment."""
+    await threat(member.guild, title,
+                 desc + "\n\n⏳ **No action taken yet.** Moderators: use the buttons below.",
+                 user=member, ping_mods=True, view=issue_view(member.id), fallback_channel=channel)
+
+
+async def raid_response(guild: discord.Guild, user_ids: set):
+    """A REAL raid (several users flagged at once, or a lockdown is on): lock down and auto-mute the raiders."""
+    await trigger_raid(guild, f"**{len(user_ids)} users** were flagged within {RAID_PUNISH_WINDOW}s (coordinated spam).")
+    muted = 0
+    for uid in user_ids:
+        m = guild.get_member(uid)
+        if not m or is_exempt(m) or m.is_timed_out():
+            continue
+        try:
+            await m.timeout(timedelta(minutes=lim(guild.id, "MUTE_MINUTES")), reason="Anti-raid: coordinated spam")
+            muted += 1
+        except discord.HTTPException:
+            pass
+        await clear_user(m)
+    if muted:
+        await threat(guild, "🚨 Raid response",
+                     f"Auto-muted **{muted}** raider(s) for {lim(guild.id, 'MUTE_MINUTES')}m and cleared their recent messages.",
+                     color=discord.Color.dark_red(), ping_mods=True)
+
+
+async def punish(member: discord.Member, reason: str, trigger: str = "", channel=None):
+    """Spam/flood/mention/invite offender: raise a review issue for the moderators. Only a real raid acts automatically."""
+    guild, now = member.guild, time.time()
+    dq = punished[guild.id]
+    dq.append((now, member.id))
     prune(dq, RAID_PUNISH_WINDOW, key=lambda x: x[0])
     users = {uid for _, uid in dq}
-    if len(users) >= RAID_PUNISH_LIMIT:
-        asyncio.create_task(trigger_raid(
-            member.guild,
-            f"**{len(users)} users** were auto-punished within {RAID_PUNISH_WINDOW}s (coordinated spam).",
-        ))
+    if len(users) >= RAID_PUNISH_LIMIT or gcfg(guild.id)["locked"]:
+        asyncio.create_task(raid_response(guild, users | {member.id}))
+        return
+    if member.is_timed_out():
+        return  # a moderator already dealt with them
+    key = (guild.id, member.id)
+    if now - issue_last.get(key, 0) < 600:
+        return  # an issue for this member is already open
+    issue_last[key] = now
+    desc = f"**User:** {member.mention} (`{member}`)\n**Reason:** {reason}"
+    if trigger:
+        desc += f"\n**Message:** {trigger[:300]}"
+    await post_issue(member, f"🛡️ Threat: {reason}", desc, channel)
 
 
 MENTION_RE = re.compile(r"<@[!&]?\d+>")
@@ -743,6 +859,7 @@ async def start_web_server():
 
 async def setup_hook():
     bot.add_view(VerifyPanel())  # keeps the Verify button working after restarts
+    bot.add_dynamic_items(ThreatButton)  # keeps threat-issue buttons working after restarts
     await start_web_server()
     try:
         synced = await bot.tree.sync()
@@ -813,7 +930,7 @@ async def trigger_raid(guild: discord.Guild, details: str):
     g = gcfg(guild.id)
     if g["locked"] or guild.id in lockdown_busy:
         return
-    await threat(guild, "🚨 RAID DETECTED — locking down", details, color=discord.Color.dark_red())
+    await threat(guild, "🚨 RAID DETECTED — locking down", details, color=discord.Color.dark_red(), ping_mods=True)
     count = await lockdown_guild(guild, details.replace("*", ""))
     await threat(
         guild,
@@ -892,7 +1009,7 @@ async def on_message(message: discord.Message):
         prune(hits, lim(message.guild.id, "INVITE_WINDOW"))
         if len(hits) >= lim(message.guild.id, "INVITE_LIMIT"):
             hits.clear()
-            await punish(member, "Invite spam", message.content)
+            await punish(member, "Invite spam", message.content, message.channel)
         return
 
     # Mentions across messages (catches "@x@x@x@x" repeated message after message)
@@ -907,7 +1024,7 @@ async def on_message(message: discord.Message):
     reason = spam_reason(message, history, now, burst, safe)
     if reason:
         mh.clear()
-        await punish(member, reason, message.content)
+        await punish(member, reason, message.content, message.channel)
         return
 
     await bot.process_commands(message)
@@ -1069,6 +1186,41 @@ async def setlog(ctx, channel: discord.TextChannel):
     save_config()
     await ctx.send(f"✅ Threat logs will go to {channel.mention}.")
     await threat(ctx.guild, "📋 Log channel set", f"By {ctx.author.mention}.", color=discord.Color.green())
+
+
+@bot.group(name="modping", invoke_without_command=True, help="Roles pinged in the threat feed.  ₹modping add|remove @role")
+@security_only()
+async def modping_cmd(ctx):
+    roles = modping_roles(ctx.guild)
+    auto = not gcfg(ctx.guild.id)["mod_roles"]
+    text = (" ".join(r.mention for r in roles) if roles else "none") + (" (auto-detected by name)" if roles and auto else "")
+    await ctx.send(embed=sf(f"Pinged for review: {text}\nUse `{px(ctx)}modping add @role` / `remove @role`.", "Moderator ping"),
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
+@modping_cmd.command(name="add")
+@security_only()
+async def modping_add(ctx, role: discord.Role):
+    ids = gcfg(ctx.guild.id)["mod_roles"]
+    if role.is_default():
+        return await ctx.send("❌ Pick a real role, not @everyone.")
+    if role.id not in ids:
+        ids.append(role.id)
+        save_config()
+    warn = "" if role.mentionable or ctx.guild.me.guild_permissions.mention_everyone else \
+        "\n⚠️ That role isn't mentionable. Turn on *Allow anyone to @mention this role* or give me **Mention Everyone**, or the ping won't notify."
+    await ctx.send(f"✅ {role.mention} will be pinged when the bot needs a moderator to check a threat.{warn}",
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
+@modping_cmd.command(name="remove")
+@security_only()
+async def modping_remove(ctx, role: discord.Role):
+    ids = gcfg(ctx.guild.id)["mod_roles"]
+    if role.id in ids:
+        ids.remove(role.id)
+        save_config()
+    await ctx.send(f"✅ {role.mention} removed from the ping list.", allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.command(aliases=["m"], help="Mute a member.  ₹m @user [for] 10s [reason]  (s/m/h/d, default minutes)")
@@ -1461,11 +1613,10 @@ async def warn(ctx, member: discord.Member, *, reason: str = "No reason"):
     extra = ""
     warn_at = lim(ctx.guild.id, "WARN_MUTE_AT")
     if warn_at and len(w) >= warn_at and not member.is_timed_out():
-        try:
-            await member.timeout(timedelta(minutes=WARN_MUTE_MINUTES), reason=f"{len(w)} warnings")
-            extra = f" Auto-muted for {WARN_MUTE_MINUTES}m ({len(w)} warnings)."
-        except discord.HTTPException:
-            extra = " ⚠️ Auto-mute failed (check role position)."
+        extra = f" Reached {len(w)} warnings: moderators were pinged to review."
+        await post_issue(member, f"⚠️ {len(w)} warnings",
+                         f"**User:** {member.mention} (`{member}`)\n**Reason:** reached {len(w)} warnings (latest: {reason[:150]})",
+                         ctx.channel)
     await ctx.send(f"⚠️ Warned {member.mention} — warning #{len(w)}.{extra}")
     await threat(ctx.guild, "⚠️ Warn",
                  f"**User:** {member.mention}\n**By:** {ctx.author.mention}\n"
@@ -1893,7 +2044,7 @@ def is_protected(guild: discord.Guild, user_id: int) -> bool:
 
 async def send_security_log(guild: discord.Guild, message: str) -> None:
     print(f"[SECURITY {guild.id}] {message.replace(chr(10), ' | ')}")
-    await threat(guild, "🛡️ Nuke Guard", message, color=discord.Color.dark_red())
+    await threat(guild, "🛡️ Nuke Guard", message, color=discord.Color.dark_red(), ping_mods=True)
 
 
 _bg = set()  # keeps background revert tasks alive
@@ -2488,7 +2639,7 @@ def help_pages(p: str):
             ("nick @user [name]", "change / reset a nickname"),
         ]),
         ("⚠️", "Warnings", [
-            ("warn @user [reason]", f"warn · auto-mute at {WARN_MUTE_AT}"),
+            ("warn @user [reason]", f"warn · moderators pinged at {WARN_MUTE_AT} warnings"),
             ("warnings @user", "list warnings"),
             ("delwarn @user <n>", "remove one"),
             ("clearwarns @user", "remove all"),
@@ -2515,6 +2666,7 @@ def help_pages(p: str):
             ("/antiraid enable|disable", "protection on / off"),
             ("/antiraid lockdown|unlock", "lock / unlock all channels"),
             ("setlog #channel", "set the threat-log channel"),
+            ("modping [add|remove @role]", "roles pinged in the threat feed to check a threat"),
             ("history [count]", "recent threats (saved across restarts)"),
         ]),
         ("🤖", "Auto-Mod", [
@@ -2550,7 +2702,13 @@ def help_pages(p: str):
             ("blacklist scan", "ban listed members + alts, list suspects"),
         ]),
         ("🎮", "Games", [
-            ("blackout @user", "Blackout Duel: hidden 4x4 grid with bombs, steals, shields and scanners (alias: bo)"),
+            ("games", "list all 21 games"),
+            ("blackout|tictactoe|connect4|quickdraw @user", "2-player duels (invite + accept)"),
+            ("rps|blackjack|slots|flip|eightball", "quick solo games and luck"),
+            ("lightsout|mines|memory|simon", "puzzle and memory games"),
+            ("trivia|guess|hangman|wordle", "brain games"),
+            ("wyr", "Would You Rather, the whole channel votes"),
+            ("scramble|mathrace|typerace", "group races: first to type it wins"),
         ]),
         ("👑", "Owner", [
             ("/set data centre", "bot owner: make this server the data centre"),
@@ -2774,6 +2932,15 @@ CHANGELOG = [
     ("Owner-only security", [
         "Anti-raid, anti-nuke and auto-mod commands (including `trust`, `setlog` and `history`) are for the server owner and bot owner only.",
         "Server admins keep the utility and moderation commands. Whitelist managers appointed by an owner still work.",
+    ]),
+    ("Moderator review", [
+        "Spam, flooding, mass mentions and invite spam no longer mute automatically. The bot posts a threat issue, pings your moderators and shows buttons: Mute, Clear msgs, Warn, Ban, Dismiss.",
+        "Real raids (3+ people flagged within 60s, or a lockdown already on) still lock down and auto-mute the raiders.",
+        "Reaching the warning limit now asks moderators to review instead of muting. `modping add @role` picks who gets pinged.",
+    ]),
+    ("Game Arcade", [
+        "20 new games: tictactoe, connect4, quickdraw, rps, blackjack, lightsout, mines, memory, simon, trivia, wyr, slots, flip, eightball, guess, hangman, wordle, scramble, mathrace, typerace.",
+        "`games` lists them all. 2-player games use an invite with Accept/Decline.",
     ]),
     ("Blackout Duel + owner fixes", [
         "New game: `blackout @user` (alias `bo`), a two-player duel on a hidden 4x4 grid of bombs, charges, thieves, shields and scanners.",
@@ -3589,7 +3756,8 @@ async def automod_cmd(ctx):
     e.add_field(name="Flooding", value=f"{lim(gid, 'FLOOD_LIMIT')}+ in {lim(gid, 'FLOOD_WINDOW')}s")
     e.add_field(name="Duplicates", value=f"{lim(gid, 'DUP_LIMIT')}+ in {lim(gid, 'DUP_WINDOW')}s")
     e.add_field(name="Invites", value=f"{lim(gid, 'INVITE_LIMIT')}+ in {lim(gid, 'INVITE_WINDOW')}s")
-    e.add_field(name="Punishment", value=f"Mute {lim(gid, 'MUTE_MINUTES')}m + clear last {CLEAR_HISTORY_SECONDS // 60}m of messages")
+    e.add_field(name="Response", value=f"Threat issue + moderator ping (buttons: mute {lim(gid, 'MUTE_MINUTES')}m, clear, warn, ban, dismiss). "
+                                        f"Real raids lock down and auto-mute.")
     e.add_field(name="Trusted", value=f"{len(g['trusted'])} member(s)")
     await ctx.send(embed=e)
 
@@ -4281,7 +4449,7 @@ class BlackoutInvite(discord.ui.View):
 async def blackout_cmd(ctx: commands.Context, opponent: discord.Member):
     if opponent.bot or opponent.id == ctx.author.id:
         return await ctx.send("❌ Pick another real member to duel.")
-    if ctx.author.id in BO_ACTIVE or opponent.id in BO_ACTIVE:
+    if {ctx.author.id, opponent.id} & (BO_ACTIVE | G_BUSY):
         return await ctx.send("❌ One of you is already in a Blackout game.")
     BO_ACTIVE.update({ctx.author.id, opponent.id})
     e = discord.Embed(title="⚡ BLACKOUT DUEL", color=SCI_CYAN, description=(
@@ -4295,6 +4463,1015 @@ async def blackout_cmd(ctx: commands.Context, opponent: discord.Member):
         f"First to **{BO_WIN_POINTS} points** wins, or last one alive."))
     view = BlackoutInvite(ctx.author, opponent)
     view.message = await ctx.send(content=opponent.mention, embed=e, view=view)
+
+
+# ================================================================
+#  GAME ARCADE · 20 games  (see the `games` command)
+# ================================================================
+def gem(title: str, desc: str, foot: Optional[str] = None, color=None) -> discord.Embed:
+    e = discord.Embed(title=title, description=desc, color=color or SCI_CYAN)
+    if foot:
+        e.set_footer(text=foot)
+    return e
+
+
+G_BUSY: set = set()   # user ids inside a 2-player game or invite
+G_CHAN: set = set()   # channels running a "first to type it" group game
+
+
+class SoloView(discord.ui.View):
+    """Base for single-player button games: only the player can press, buttons lock on timeout."""
+    def __init__(self, user, timeout: float = 120):
+        super().__init__(timeout=timeout)
+        self.user, self.message = user, None
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id != self.user.id:
+            await i.response.send_message("That's not your game. Start your own!", ephemeral=True)
+            return False
+        return True
+
+    def lock(self):
+        for c in self.children:
+            c.disabled = True
+
+    async def on_timeout(self):
+        self.lock()
+        try:
+            await self.message.edit(view=self)
+        except (discord.HTTPException, AttributeError):
+            pass
+
+
+# ---------------------------------------------------------------- 2-player plumbing
+class GInvite(discord.ui.View):
+    def __init__(self, a, b, starter):
+        super().__init__(timeout=60)
+        self.a, self.b, self.starter, self.message, self.done = a, b, starter, None, False
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id not in (self.a.id, self.b.id):
+            await i.response.send_message("This invite isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    def release(self):
+        self.done = True
+        G_BUSY.discard(self.a.id)
+        G_BUSY.discard(self.b.id)
+        self.stop()
+
+    @discord.ui.button(label="Accept", emoji="⚔️", style=discord.ButtonStyle.success)
+    async def accept(self, i: discord.Interaction, button: discord.ui.Button):
+        if i.user.id != self.b.id:
+            return await i.response.send_message("Only the challenged player can accept.", ephemeral=True)
+        self.done = True
+        self.stop()
+        await self.starter(i, self.a, self.b)
+
+    @discord.ui.button(label="Decline", emoji="✖️", style=discord.ButtonStyle.danger)
+    async def decline(self, i: discord.Interaction, button: discord.ui.Button):
+        self.release()
+        await i.response.edit_message(content="❌ Cancelled.", embed=None, view=None)
+
+    async def on_timeout(self):
+        if self.done:
+            return
+        self.release()
+        try:
+            await self.message.edit(content="⌛ Invite expired.", embed=None, view=None)
+        except (discord.HTTPException, AttributeError):
+            pass
+
+
+async def challenge(ctx, opponent: discord.Member, title: str, rules: str, starter) -> None:
+    if opponent.bot or opponent.id == ctx.author.id:
+        return await ctx.send("❌ Pick another real member to play against.")
+    if {ctx.author.id, opponent.id} & (G_BUSY | BO_ACTIVE):
+        return await ctx.send("❌ One of you is already in a game.")
+    G_BUSY.update({ctx.author.id, opponent.id})
+    v = GInvite(ctx.author, opponent, starter)
+    e = gem(title, f"{ctx.author.mention} challenges {opponent.mention}!\n\n{rules}")
+    v.message = await ctx.send(content=opponent.mention, embed=e, view=v)
+
+
+class DuelView(discord.ui.View):
+    """Turn-based 2-player base. Subclasses implement render(final)."""
+    def __init__(self, a, b, timeout: float = 90):
+        super().__init__(timeout=timeout)
+        self.players, self.turn, self.message, self.over = [a, b], 0, None, False
+
+    def render(self, final: Optional[str] = None) -> discord.Embed:
+        raise NotImplementedError
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id not in (p.id for p in self.players):
+            await i.response.send_message("You're not in this game.", ephemeral=True)
+            return False
+        if i.user.id != self.players[self.turn].id:
+            await i.response.send_message("⏳ Not your turn.", ephemeral=True)
+            return False
+        return True
+
+    def end(self, text: str) -> discord.Embed:
+        self.over = True
+        for p in self.players:
+            G_BUSY.discard(p.id)
+        for c in self.children:
+            c.disabled = True
+        self.stop()
+        return self.render(final=text)
+
+    async def on_timeout(self):
+        if self.over or not self.message:
+            return
+        loser, winner = self.players[self.turn], self.players[1 - self.turn]
+        try:
+            await self.message.edit(embed=self.end(f"⏰ {loser.display_name} took too long. 🏆 {winner.display_name} wins!"), view=self)
+        except discord.HTTPException:
+            pass
+
+
+# ================= 1. TIC-TAC-TOE (2p) =================
+TTT_LINES = [(0, 1, 2), (3, 4, 5), (6, 7, 8), (0, 3, 6), (1, 4, 7), (2, 5, 8), (0, 4, 8), (2, 4, 6)]
+
+
+def ttt_winner(b: list):
+    for x, y, z in TTT_LINES:
+        if b[x] is not None and b[x] == b[y] == b[z]:
+            return b[x]
+    return None
+
+
+class TTTCell(discord.ui.Button):
+    def __init__(self, idx: int):
+        super().__init__(style=discord.ButtonStyle.secondary, label="\u200b", row=idx // 3)
+        self.idx = idx
+
+    async def callback(self, i: discord.Interaction):
+        await self.view.play(i, self)
+
+
+class TTTGame(DuelView):
+    MARKS = ["❌", "⭕"]
+
+    def __init__(self, a, b):
+        super().__init__(a, b, timeout=60)
+        self.board = [None] * 9
+        for n in range(9):
+            self.add_item(TTTCell(n))
+
+    def render(self, final=None):
+        return gem("❌⭕ TIC-TAC-TOE", f"❌ **{self.players[0].display_name}**  vs  ⭕ **{self.players[1].display_name}**",
+                   final or f"{self.MARKS[self.turn]} {self.players[self.turn].display_name}'s turn")
+
+    async def play(self, i, cell):
+        m = self.turn
+        self.board[cell.idx] = m
+        cell.disabled, cell.label, cell.emoji = True, None, self.MARKS[m]
+        cell.style = discord.ButtonStyle.danger if m == 0 else discord.ButtonStyle.primary
+        if ttt_winner(self.board) is not None:
+            return await i.response.edit_message(embed=self.end(f"🏆 {self.players[m].display_name} wins!"), view=self)
+        if all(x is not None for x in self.board):
+            return await i.response.edit_message(embed=self.end("🤝 Draw!"), view=self)
+        self.turn = 1 - m
+        await i.response.edit_message(embed=self.render(), view=self)
+
+
+async def _ttt_start(i, a, b):
+    g = TTTGame(a, b)
+    g.message = i.message
+    await i.response.edit_message(content=None, embed=g.render(), view=g)
+
+
+@bot.hybrid_command(name="tictactoe", aliases=["ttt"], description="Tic-Tac-Toe against a member")
+@commands.guild_only()
+async def ttt_cmd(ctx, opponent: discord.Member):
+    await challenge(ctx, opponent, "❌⭕ TIC-TAC-TOE", "Get three in a row. 60s per move.", _ttt_start)
+
+
+# ================= 2. CONNECT FOUR (2p) =================
+def c4_winner(g: list) -> int:
+    for r in range(6):
+        for c in range(7):
+            p = g[r][c]
+            if not p:
+                continue
+            for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
+                if all(0 <= r + dr * k < 6 and 0 <= c + dc * k < 7 and g[r + dr * k][c + dc * k] == p for k in range(4)):
+                    return p
+    return 0
+
+
+class C4Game(DuelView):
+    DISC = {0: "⚪", 1: "🔴", 2: "🟡"}
+
+    def __init__(self, a, b):
+        super().__init__(a, b, timeout=90)
+        self.grid = [[0] * 7 for _ in range(6)]
+        for c in range(7):
+            self.add_item(GameButton(c, label=str(c + 1), row=0 if c < 4 else 1))
+
+    def render(self, final=None):
+        rows = "\n".join("".join(self.DISC[x] for x in r) for r in self.grid)
+        head = "1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣7️⃣"
+        names = f"🔴 **{self.players[0].display_name}**  vs  🟡 **{self.players[1].display_name}**"
+        return gem("🔴🟡 CONNECT FOUR", f"{names}\n\n{head}\n{rows}",
+                   final or f"{self.DISC[self.turn + 1]} {self.players[self.turn].display_name}'s turn")
+
+    async def on_pick(self, i, button):
+        c, me = button.value, self.turn + 1
+        for r in range(5, -1, -1):
+            if self.grid[r][c] == 0:
+                self.grid[r][c] = me
+                break
+        if c4_winner(self.grid):
+            return await i.response.edit_message(embed=self.end(f"🏆 {self.players[self.turn].display_name} wins!"), view=self)
+        if all(self.grid[0]):
+            return await i.response.edit_message(embed=self.end("🤝 The board is full: draw!"), view=self)
+        for b in self.children:
+            b.disabled = self.grid[0][b.value] != 0
+        self.turn = 1 - self.turn
+        await i.response.edit_message(embed=self.render(), view=self)
+
+
+async def _c4_start(i, a, b):
+    g = C4Game(a, b)
+    g.message = i.message
+    await i.response.edit_message(content=None, embed=g.render(), view=g)
+
+
+@bot.hybrid_command(name="connect4", aliases=["c4"], description="Connect Four against a member")
+@commands.guild_only()
+async def c4_cmd(ctx, opponent: discord.Member):
+    await challenge(ctx, opponent, "🔴🟡 CONNECT FOUR", "Drop discs, connect four in any direction.", _c4_start)
+
+
+# ================= 3. QUICK DRAW (2p) =================
+class QDView(discord.ui.View):
+    def __init__(self, a, b):
+        super().__init__(timeout=40)
+        self.players, self.live, self.over, self.message, self.task, self.t0 = [a, b], False, False, None, None, 0.0
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id not in (p.id for p in self.players):
+            await i.response.send_message("You're not in this duel.", ephemeral=True)
+            return False
+        return True
+
+    def _free(self):
+        self.over = True
+        for p in self.players:
+            G_BUSY.discard(p.id)
+        self.stop()
+
+    @discord.ui.button(label="WAIT…", emoji="✋", style=discord.ButtonStyle.danger)
+    async def hit(self, i: discord.Interaction, button: discord.ui.Button):
+        if self.over:
+            return await i.response.defer()
+        me = i.user
+        other = self.players[1] if me.id == self.players[0].id else self.players[0]
+        self._free()
+        button.disabled = True
+        if not self.live:
+            text = f"🚨 **{me.display_name}** jumped the gun! 🏆 **{other.display_name}** wins."
+        else:
+            text = f"🏆 **{me.display_name}** drew first! ({int((time.monotonic() - self.t0) * 1000)} ms)"
+        await i.response.edit_message(embed=gem("🤠 QUICK DRAW", text), view=self)
+
+    async def arm(self):
+        await asyncio.sleep(random.uniform(2.5, 7))
+        if self.over:
+            return
+        self.live, self.t0 = True, time.monotonic()
+        b = self.children[0]
+        b.label, b.emoji, b.style = "DRAW!", "🔫", discord.ButtonStyle.success
+        try:
+            await self.message.edit(embed=gem("🤠 QUICK DRAW", "# DRAW!"), view=self)
+        except discord.HTTPException:
+            pass
+
+    async def on_timeout(self):
+        if self.over:
+            return
+        self._free()
+        self.children[0].disabled = True
+        try:
+            await self.message.edit(embed=gem("🤠 QUICK DRAW", "Nobody drew. 😴"), view=self)
+        except discord.HTTPException:
+            pass
+
+
+async def _qd_start(i, a, b):
+    v = QDView(a, b)
+    v.message = i.message
+    await i.response.edit_message(content=None, embed=gem(
+        "🤠 QUICK DRAW", "Wait for the button to turn **green**, then tap it first.\nTap early and you lose!"), view=v)
+    v.task = asyncio.create_task(v.arm())
+
+
+@bot.hybrid_command(name="quickdraw", aliases=["qd"], description="Reaction duel: first to tap after DRAW wins")
+@commands.guild_only()
+async def qd_cmd(ctx, opponent: discord.Member):
+    await challenge(ctx, opponent, "🤠 QUICK DRAW", "Wait for green, tap first. Tapping early loses.", _qd_start)
+
+
+# ================= 4. ROCK PAPER SCISSORS (best of 3) =================
+RPS_BEATS = {"🪨": "✂️", "📄": "🪨", "✂️": "📄"}
+RPS_NAMES = {"🪨": "Rock", "📄": "Paper", "✂️": "Scissors"}
+
+
+class RPSView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=90)
+        self.me = self.cpu = 0
+        self.log = "First to 2 wins. Choose!"
+        for e, n in RPS_NAMES.items():
+            self.add_item(GameButton(e, label=n, emoji=e))
+
+    def embed(self):
+        return gem("🪨📄✂️ ROCK PAPER SCISSORS", f"**You {self.me}** — **Bot {self.cpu}**\n\n{self.log}")
+
+    async def on_pick(self, i, button):
+        mine, theirs = button.value, random.choice(list(RPS_BEATS))
+        if mine == theirs:
+            self.log = f"{mine} vs {theirs}: tie!"
+        elif RPS_BEATS[mine] == theirs:
+            self.me += 1
+            self.log = f"{mine} beats {theirs}: you win the round!"
+        else:
+            self.cpu += 1
+            self.log = f"{theirs} beats {mine}: the bot wins the round."
+        if 2 in (self.me, self.cpu):
+            self.log += "\n\n" + ("🏆 **You win the match!**" if self.me == 2 else "🤖 **The bot wins the match.**")
+            self.lock()
+            self.stop()
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+
+@bot.hybrid_command(name="rps", description="Rock Paper Scissors vs the bot (best of 3)")
+@commands.guild_only()
+async def rps_cmd(ctx):
+    v = RPSView(ctx.author)
+    v.message = await ctx.send(embed=v.embed(), view=v)
+
+
+# ================= 5. BLACKJACK =================
+def bj_total(hand: list) -> int:
+    t = sum(10 if r >= 10 else 11 if r == 1 else r for r, _ in hand)
+    aces = sum(1 for r, _ in hand if r == 1)
+    while t > 21 and aces:
+        t -= 10
+        aces -= 1
+    return t
+
+
+def bj_name(card) -> str:
+    r, s = card
+    return {1: "A", 11: "J", 12: "Q", 13: "K"}.get(r, str(r)) + s
+
+
+class BlackjackView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=90)
+        self.deck = [(r, s) for r in range(1, 14) for s in "♠♥♦♣"]
+        random.shuffle(self.deck)
+        self.p = [self.deck.pop(), self.deck.pop()]
+        self.d = [self.deck.pop(), self.deck.pop()]
+        self.result = None
+        if bj_total(self.p) == 21:
+            self.settle()
+
+    def settle(self):
+        while bj_total(self.d) < 17 and bj_total(self.p) <= 21:
+            self.d.append(self.deck.pop())
+        pt, dt = bj_total(self.p), bj_total(self.d)
+        if pt > 21:
+            self.result = "💥 Bust! You lose."
+        elif pt == 21 and len(self.p) == 2 and not (dt == 21 and len(self.d) == 2):
+            self.result = "🃏 **Blackjack!** You win!"
+        elif dt > 21:
+            self.result = "🎉 Dealer busts, you win!"
+        elif pt > dt:
+            self.result = "🏆 You win!"
+        elif pt == dt:
+            self.result = "🤝 Push (tie)."
+        else:
+            self.result = "😔 Dealer wins."
+        self.lock()
+        self.stop()
+
+    def embed(self):
+        hide = self.result is None
+        dealer = f"`{bj_name(self.d[0])}` `??`" if hide else " ".join(f"`{bj_name(c)}`" for c in self.d)
+        dtot = "?" if hide else bj_total(self.d)
+        e = gem("🃏 BLACKJACK", f"**Dealer** ({dtot}): {dealer}\n**You** ({bj_total(self.p)}): "
+                + " ".join(f"`{bj_name(c)}`" for c in self.p) + (f"\n\n{self.result}" if self.result else ""))
+        return e
+
+    @discord.ui.button(label="Hit", emoji="➕", style=discord.ButtonStyle.primary)
+    async def hit(self, i, button):
+        self.p.append(self.deck.pop())
+        if bj_total(self.p) >= 21:
+            self.settle()
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Stand", emoji="✋", style=discord.ButtonStyle.secondary)
+    async def stand(self, i, button):
+        self.settle()
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+
+@bot.hybrid_command(name="blackjack", aliases=["bj"], description="Play Blackjack against the dealer")
+@commands.guild_only()
+async def bj_cmd(ctx):
+    v = BlackjackView(ctx.author)
+    if v.result:
+        return await ctx.send(embed=v.embed(), view=v)
+    v.message = await ctx.send(embed=v.embed(), view=v)
+
+
+# ================= 6. LIGHTS OUT (5x5 puzzle) =================
+class LightsOut(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=300)
+        self.on, self.moves = [False] * 25, 0
+        self.cells = [GameButton(n, label="\u200b", row=n // 5) for n in range(25)]
+        while not any(self.on):
+            for n in random.sample(range(25), 9):
+                self._toggle(n)
+        for c in self.cells:
+            self.add_item(c)
+        self._paint()
+
+    def _toggle(self, n: int):
+        r, c = divmod(n, 5)
+        for rr, cc in ((r, c), (r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+            if 0 <= rr < 5 and 0 <= cc < 5:
+                self.on[rr * 5 + cc] = not self.on[rr * 5 + cc]
+
+    def _paint(self):
+        for c in self.cells:
+            lit = self.on[c.value]
+            c.emoji, c.label = ("💡" if lit else "⬛"), None
+            c.style = discord.ButtonStyle.success if lit else discord.ButtonStyle.secondary
+
+    def embed(self, win=False):
+        return gem("💡 LIGHTS OUT", "🎉 **All lights off!**" if win else "Tap a tile: it flips itself and its 4 neighbours.\nTurn **every** light off.",
+                   f"Moves: {self.moves}")
+
+    async def on_pick(self, i, button):
+        self._toggle(button.value)
+        self.moves += 1
+        self._paint()
+        win = not any(self.on)
+        if win:
+            self.lock()
+            self.stop()
+        await i.response.edit_message(embed=self.embed(win), view=self)
+
+
+@bot.hybrid_command(name="lightsout", aliases=["lo"], description="Lights Out puzzle: switch every light off")
+@commands.guild_only()
+async def lo_cmd(ctx):
+    v = LightsOut(ctx.author)
+    v.message = await ctx.send(embed=v.embed(), view=v)
+
+
+# ================= 7. MINESWEEPER (5x5, 5 mines) =================
+class MineView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=300)
+        self.mines, self.seen = None, set()
+        self.cells = [GameButton(n, label="?", row=n // 5) for n in range(25)]
+        for c in self.cells:
+            self.add_item(c)
+
+    def _near(self, n: int) -> int:
+        r, c = divmod(n, 5)
+        return sum(1 for dr in (-1, 0, 1) for dc in (-1, 0, 1) if (dr or dc)
+                   and 0 <= r + dr < 5 and 0 <= c + dc < 5 and (r + dr) * 5 + c + dc in self.mines)
+
+    def embed(self, text=None):
+        return gem("💣 MINESWEEPER", text or "Reveal all **20 safe** tiles. Numbers = mines touching that tile (diagonals count).\nThe first tap is always safe.",
+                   f"Safe tiles found: {len(self.seen)}/20")
+
+    async def on_pick(self, i, button):
+        n = button.value
+        if self.mines is None:
+            self.mines = set(random.sample([x for x in range(25) if x != n], 5))
+        if n in self.mines:
+            for c in self.cells:
+                if c.value in self.mines:
+                    c.emoji, c.label, c.style = "💣", None, discord.ButtonStyle.danger
+            self.lock()
+            self.stop()
+            return await i.response.edit_message(embed=self.embed("💥 **Boom!** You hit a mine."), view=self)
+        button.label, button.style, button.disabled = str(self._near(n)), discord.ButtonStyle.success, True
+        self.seen.add(n)
+        if len(self.seen) == 20:
+            self.lock()
+            self.stop()
+            return await i.response.edit_message(embed=self.embed("🏆 **Cleared!** Every safe tile found."), view=self)
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+
+@bot.hybrid_command(name="mines", aliases=["minesweeper"], description="Minesweeper on a 5x5 button grid")
+@commands.guild_only()
+async def mines_cmd(ctx):
+    v = MineView(ctx.author)
+    v.message = await ctx.send(embed=v.embed(), view=v)
+
+
+# ================= 8. MEMORY MATCH =================
+class MemView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=300)
+        sym = ["🍎", "🍌", "🍇", "🍒", "🍋", "🥝", "🍉", "🍓"] * 2
+        random.shuffle(sym)
+        self.sym, self.first, self.matched, self.moves, self.busy = sym, None, set(), 0, False
+        self.cells = [GameButton(n, label="?", row=n // 4) for n in range(16)]
+        for c in self.cells:
+            self.add_item(c)
+
+    def embed(self, text=None):
+        return gem("🧠 MEMORY MATCH", text or "Flip two tiles. Match all 8 pairs in as few moves as you can.",
+                   f"Moves: {self.moves} · Pairs: {len(self.matched) // 2}/8")
+
+    def _show(self, c):
+        c.label, c.emoji = None, self.sym[c.value]
+
+    def _hide(self, c):
+        c.label, c.emoji, c.style = "?", None, discord.ButtonStyle.secondary
+
+    async def on_pick(self, i, button):
+        n = button.value
+        if self.busy or n in self.matched or n == self.first:
+            return await i.response.defer()
+        self._show(button)
+        button.style = discord.ButtonStyle.primary
+        if self.first is None:
+            self.first = n
+            return await i.response.edit_message(embed=self.embed(), view=self)
+        a, self.first = self.first, None
+        self.moves += 1
+        other = self.cells[a]
+        if self.sym[a] == self.sym[n]:
+            self.matched |= {a, n}
+            for c in (other, button):
+                c.style, c.disabled = discord.ButtonStyle.success, True
+            if len(self.matched) == 16:
+                self.stop()
+                return await i.response.edit_message(embed=self.embed(f"🏆 **Done in {self.moves} moves!**"), view=self)
+            return await i.response.edit_message(embed=self.embed(), view=self)
+        self.busy = True
+        await i.response.edit_message(embed=self.embed("❌ No match…"), view=self)
+        await asyncio.sleep(1.2)
+        self._hide(other)
+        self._hide(button)
+        self.busy = False
+        await i.edit_original_response(embed=self.embed(), view=self)
+
+
+@bot.hybrid_command(name="memory", aliases=["match"], description="Memory match: find all 8 pairs")
+@commands.guild_only()
+async def mem_cmd(ctx):
+    v = MemView(ctx.author)
+    v.message = await ctx.send(embed=v.embed(), view=v)
+
+
+# ================= 9. SIMON (sequence memory) =================
+SIMON = ["🔴", "🟢", "🔵", "🟡"]
+
+
+class SimonView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=90)
+        self.seq, self.pos = [], 0
+        for e in SIMON:
+            self.add_item(GameButton(e, emoji=e))
+
+    def embed(self, text):
+        return gem("🎵 SIMON", text, f"Round {len(self.seq)}/10")
+
+    def _set(self, disabled: bool):
+        for c in self.children:
+            c.disabled = disabled
+
+    async def next_round(self):
+        self.seq.append(random.choice(SIMON))
+        self.pos = 0
+        self._set(True)
+        await self.message.edit(embed=self.embed("👀 Watch the sequence…"), view=self)
+        await asyncio.sleep(1)
+        for k, e in enumerate(self.seq, 1):
+            await self.message.edit(embed=self.embed(f"**{k}.**  {e}"), view=self)
+            await asyncio.sleep(0.8)
+        self._set(False)
+        await self.message.edit(embed=self.embed("🎮 Your turn! Repeat it."), view=self)
+
+    async def on_pick(self, i, button):
+        if not self.seq or self.pos >= len(self.seq):
+            return await i.response.defer()
+        if button.value != self.seq[self.pos]:
+            self.lock()
+            self.stop()
+            return await i.response.edit_message(embed=self.embed(f"❌ Wrong! You cleared **{len(self.seq) - 1}** round(s)."), view=self)
+        self.pos += 1
+        if self.pos < len(self.seq):
+            return await i.response.defer()
+        if len(self.seq) >= 10:
+            self.lock()
+            self.stop()
+            return await i.response.edit_message(embed=self.embed("🏆 **Perfect memory!** All 10 rounds cleared."), view=self)
+        self._set(True)
+        await i.response.edit_message(embed=self.embed("✅ Nice!"), view=self)
+        await asyncio.sleep(0.8)
+        await self.next_round()
+
+
+@bot.hybrid_command(name="simon", description="Simon: repeat the growing colour sequence")
+@commands.guild_only()
+async def simon_cmd(ctx):
+    v = SimonView(ctx.author)
+    v.message = await ctx.send(embed=v.embed("Get ready…"), view=v)
+    await v.next_round()
+
+
+# ================= 10. TRIVIA (5 questions) =================
+TRIVIA = [
+    ("What is the capital of Japan?", "Tokyo", ["Kyoto", "Osaka", "Seoul"]),
+    ("Which planet is closest to the Sun?", "Mercury", ["Venus", "Mars", "Earth"]),
+    ("What is the chemical symbol for gold?", "Au", ["Ag", "Gd", "Go"]),
+    ("How many continents are there?", "7", ["5", "6", "8"]),
+    ("Which is the largest ocean?", "Pacific", ["Atlantic", "Indian", "Arctic"]),
+    ("Who painted the Mona Lisa?", "Leonardo da Vinci", ["Michelangelo", "Raphael", "Picasso"]),
+    ("What is the hardest natural substance?", "Diamond", ["Quartz", "Iron", "Topaz"]),
+    ("How many sides does a hexagon have?", "6", ["5", "7", "8"]),
+    ("Which gas do plants absorb from the air?", "Carbon dioxide", ["Oxygen", "Nitrogen", "Helium"]),
+    ("Which is the largest planet in our solar system?", "Jupiter", ["Saturn", "Neptune", "Earth"]),
+    ("Which language is discord.py written in?", "Python", ["Java", "Rust", "Go"]),
+    ("In which year did humans first land on the Moon?", "1969", ["1959", "1972", "1965"]),
+    ("Which is the fastest land animal?", "Cheetah", ["Lion", "Horse", "Leopard"]),
+    ("How many bones does an adult human have?", "206", ["186", "212", "256"]),
+    ("What is the smallest prime number?", "2", ["0", "1", "3"]),
+    ("Which planet is known as the Red Planet?", "Mars", ["Venus", "Jupiter", "Mercury"]),
+    ("What is 5 in binary?", "101", ["110", "111", "100"]),
+    ("Who wrote Romeo and Juliet?", "William Shakespeare", ["Charles Dickens", "Jane Austen", "Mark Twain"]),
+    ("How many minutes are in a day?", "1440", ["1240", "1400", "2400"]),
+    ("What is H2O commonly called?", "Water", ["Oxygen", "Hydrogen", "Salt"]),
+]
+
+
+class TriviaView(SoloView):
+    def __init__(self, user, q: str, answer: str, wrong: list, n: int):
+        super().__init__(user, timeout=20)
+        self.q, self.answer, self.n, self.correct = q, answer, n, None
+        opts = [answer] + wrong
+        random.shuffle(opts)
+        for k, o in enumerate(opts):
+            self.add_item(GameButton(o, label=o, row=k // 2))
+
+    def embed(self, text=None):
+        return gem(f"❓ TRIVIA {self.n}/5", text or f"**{self.q}**", "20 seconds")
+
+    async def on_pick(self, i, button):
+        self.correct = button.value == self.answer
+        for c in self.children:
+            c.disabled = True
+            if c.value == self.answer:
+                c.style = discord.ButtonStyle.success
+        if not self.correct:
+            button.style = discord.ButtonStyle.danger
+        self.stop()
+        await i.response.edit_message(embed=self.embed(f"**{self.q}**\n\n" + ("✅ Correct!" if self.correct else f"❌ It was **{self.answer}**.")), view=self)
+
+    async def on_timeout(self):
+        self.lock()  # the command loop shows the time-out text
+
+
+@bot.hybrid_command(name="trivia", description="5 trivia questions, 20 seconds each")
+@commands.guild_only()
+async def trivia_cmd(ctx):
+    score, msg = 0, None
+    for n, (q, a, w) in enumerate(random.sample(TRIVIA, 5), 1):
+        v = TriviaView(ctx.author, q, a, w, n)
+        if msg is None:
+            msg = await ctx.send(embed=v.embed(), view=v)
+        else:
+            await msg.edit(embed=v.embed(), view=v)
+        v.message = msg
+        await v.wait()
+        if v.correct is None:
+            await msg.edit(embed=v.embed(f"**{q}**\n\n⏰ Time's up! It was **{a}**."), view=v)
+        score += bool(v.correct)
+        await asyncio.sleep(1.8)
+    grade = ["😬", "😅", "🙂", "😎", "🔥", "🏆"][score]
+    await msg.edit(embed=gem("❓ TRIVIA RESULT", f"{grade} You scored **{score}/5**!"), view=None)
+
+
+# ================= 11. WOULD YOU RATHER (everyone votes) =================
+WYR = [
+    ("be able to fly", "be able to breathe underwater"), ("never use social media again", "never watch a movie again"),
+    ("always be 10 minutes late", "always be 20 minutes early"), ("have unlimited pizza", "have unlimited ice cream"),
+    ("be invisible", "read minds"), ("live in space", "live under the sea"),
+    ("have a pet dragon", "have a pet robot"), ("speak every language", "play every instrument"),
+    ("only whisper", "only shout"), ("have no internet for a year", "have no music for a year"),
+    ("time travel to the past", "time travel to the future"), ("be a famous gamer", "be a famous musician"),
+]
+
+
+class WYRView(discord.ui.View):
+    def __init__(self, a: str, b: str):
+        super().__init__(timeout=60)
+        self.opts, self.votes, self.message = (a, b), {}, None
+        self.add_item(GameButton(0, label=a[:80], emoji="🅰️"))
+        self.add_item(GameButton(1, label=b[:80], emoji="🅱️"))
+
+    def embed(self, final=False):
+        counts = [sum(1 for v in self.votes.values() if v == k) for k in (0, 1)]
+        total = sum(counts) or 1
+        lines = []
+        for k, (o, c) in enumerate(zip(self.opts, counts)):
+            filled = round(10 * c / total)
+            lines.append(f"{'🅰️' if k == 0 else '🅱️'} **{o}**\n{'🟦' * filled}{'⬜' * (10 - filled)} {c} ({round(100 * c / total)}%)")
+        return gem("🤔 WOULD YOU RATHER…", "\n\n".join(lines), "Final results" if final else "Anyone can vote · tap again to change · 60s")
+
+    async def on_pick(self, i, button):
+        self.votes[i.user.id] = button.value
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+    async def on_timeout(self):
+        for c in self.children:
+            c.disabled = True
+        try:
+            await self.message.edit(embed=self.embed(final=True), view=self)
+        except (discord.HTTPException, AttributeError):
+            pass
+
+
+@bot.hybrid_command(name="wyr", aliases=["wouldyourather"], description="Would You Rather: the whole channel votes")
+@commands.guild_only()
+async def wyr_cmd(ctx):
+    a, b = random.choice(WYR)
+    v = WYRView(a, b)
+    v.message = await ctx.send(embed=v.embed(), view=v)
+
+
+# ================= 12. SLOTS =================
+SLOT_SYMS = ["🍒", "🍋", "🍇", "🔔", "💎", "7️⃣"]
+
+
+@bot.hybrid_command(name="slots", description="Spin the slot machine")
+@commands.guild_only()
+async def slots_cmd(ctx):
+    msg = await ctx.send(embed=gem("🎰 SLOTS", "🔄 | 🔄 | 🔄"))
+    reels = [random.choice(SLOT_SYMS) for _ in range(3)]
+    for k in range(1, 4):
+        await asyncio.sleep(0.7)
+        shown = reels[:k] + ["🔄"] * (3 - k)
+        await msg.edit(embed=gem("🎰 SLOTS", " | ".join(shown)))
+    if len(set(reels)) == 1:
+        res = "💰 **JACKPOT!!!**" if reels[0] in ("💎", "7️⃣") else "🎉 **Triple!** Big win!"
+    elif len(set(reels)) == 2:
+        res = "✨ Nice pair!"
+    else:
+        res = "💨 No luck. Spin again!"
+    await msg.edit(embed=gem("🎰 SLOTS", f"{' | '.join(reels)}\n\n{res}"))
+
+
+# ================= 13. COIN FLIP =================
+@bot.hybrid_command(name="flip", aliases=["coinflip", "cf"], description="Flip a coin (optionally call heads or tails)")
+@commands.guild_only()
+async def flip_cmd(ctx, call: Optional[str] = None):
+    side = random.choice(["Heads", "Tails"])
+    text = f"🪙 It landed on **{side}**!"
+    if call and call.lower() in ("heads", "tails", "h", "t"):
+        won = side.lower().startswith(call.lower()[0])
+        text += "\n" + ("✅ You called it!" if won else "❌ Wrong call.")
+    await ctx.send(embed=gem("🪙 COIN FLIP", text))
+
+
+# ================= 14. MAGIC 8-BALL =================
+EIGHT = ["It is certain.", "Without a doubt.", "Yes, definitely.", "Most likely.", "Signs point to yes.",
+         "Reply hazy, try again.", "Ask again later.", "Better not tell you now.", "Cannot predict now.",
+         "Don't count on it.", "My reply is no.", "Very doubtful.", "Outlook not so good."]
+
+
+@bot.hybrid_command(name="eightball", aliases=["8ball"], description="Ask the magic 8-ball")
+@commands.guild_only()
+async def eight_cmd(ctx, *, question: str):
+    await ctx.send(embed=gem("🎱 MAGIC 8-BALL", f"**Q:** {question[:200]}\n**A:** {random.choice(EIGHT)}"))
+
+
+# ================= 15. NUMBER GUESS =================
+@bot.hybrid_command(name="guess", description="Guess my number from 1 to 100 in 7 tries")
+@commands.guild_only()
+async def guess_cmd(ctx):
+    secret, tries = random.randint(1, 100), 7
+    await ctx.send(embed=gem("🔢 NUMBER GUESS", f"{ctx.author.mention}, I'm thinking of a number **1–100**.\n"
+                                                f"Type your guesses in chat. You have **{tries}** tries. (`quit` to stop)"))
+    chk = lambda m: m.author.id == ctx.author.id and m.channel.id == ctx.channel.id and (
+        m.content.strip().isdigit() or m.content.strip().lower() == "quit")
+    while tries:
+        try:
+            m = await bot.wait_for("message", check=chk, timeout=40)
+        except asyncio.TimeoutError:
+            return await ctx.send(f"⏰ Time's up! It was **{secret}**.")
+        if m.content.strip().lower() == "quit":
+            return await ctx.send(f"🏳️ It was **{secret}**.")
+        g = int(m.content.strip())
+        tries -= 1
+        if g == secret:
+            return await ctx.send(f"🎉 **{g}** is right! {ctx.author.mention} wins with {7 - tries} guess(es).")
+        hint = "⬆️ Higher" if g < secret else "⬇️ Lower"
+        await ctx.send(f"{hint}! **{tries}** tries left.")
+    await ctx.send(f"💀 Out of tries! It was **{secret}**.")
+
+
+# ================= 16. HANGMAN =================
+HANG_WORDS = ["python", "discord", "keyboard", "rocket", "planet", "jungle", "pirate", "dragon", "castle", "island",
+              "guitar", "window", "puzzle", "wizard", "thunder", "mystery", "bicycle", "penguin", "volcano", "diamond"]
+
+
+@bot.hybrid_command(name="hangman", aliases=["hm"], description="Hangman: type letters or the whole word")
+@commands.guild_only()
+async def hangman_cmd(ctx):
+    word, lives, used = random.choice(HANG_WORDS), 6, set()
+
+    def board(note=""):
+        shown = " ".join(c.upper() if c in used else "▫️" for c in word)
+        return gem("🪢 HANGMAN", f"{shown}\n\n❤️ {'❤️' * lives}{'🖤' * (6 - lives)}\nUsed: {' '.join(sorted(used)).upper() or '—'}\n{note}",
+                   "Type a letter or the whole word · quit to stop")
+
+    msg = await ctx.send(embed=board())
+    chk = lambda m: m.author.id == ctx.author.id and m.channel.id == ctx.channel.id and m.content.strip().isalpha() and (
+        len(m.content.strip()) == 1 or len(m.content.strip()) == len(word) or m.content.strip().lower() == "quit")
+    while lives and not all(c in used for c in word):
+        try:
+            m = await bot.wait_for("message", check=chk, timeout=60)
+        except asyncio.TimeoutError:
+            return await msg.edit(embed=gem("🪢 HANGMAN", f"⏰ Time's up! The word was **{word}**."))
+        t = m.content.strip().lower()
+        if t == "quit":
+            return await msg.edit(embed=gem("🪢 HANGMAN", f"🏳️ The word was **{word}**."))
+        if len(t) == 1:
+            if t in used:
+                continue
+            used.add(t)
+            if t not in word:
+                lives -= 1
+        else:
+            if t == word:
+                used |= set(word)
+                break
+            lives -= 1
+        await msg.edit(embed=board())
+    if lives:
+        await msg.edit(embed=gem("🪢 HANGMAN", f"🎉 You got it! The word was **{word}**."))
+    else:
+        await msg.edit(embed=gem("🪢 HANGMAN", f"💀 Dead! The word was **{word}**."))
+
+
+# ================= 17. WORDLE =================
+WORDLE = ["crane", "pride", "flame", "ghost", "light", "brave", "storm", "plant", "sweet", "train", "dream", "cloud",
+          "river", "stone", "sword", "queen", "knife", "tiger", "music", "night", "ocean", "pizza", "robot", "smile",
+          "tower", "vivid", "zebra", "magic", "apple", "beach", "candy", "dance", "eagle", "flute", "grape", "honey",
+          "igloo", "joker", "koala", "lemon", "mango", "noble", "olive", "piano", "quiet", "radio", "snake", "table",
+          "unity", "voice", "water", "young", "bread", "chair", "dozen", "earth", "fresh", "giant", "heart", "juice",
+          "laugh", "mouse", "nurse", "paint", "rapid", "shark", "tulip", "wheel"]
+
+
+def wordle_score(guess: str, answer: str) -> str:
+    res, left = ["⬛"] * 5, list(answer)
+    for k in range(5):
+        if guess[k] == answer[k]:
+            res[k] = "🟩"
+            left.remove(guess[k])
+    for k in range(5):
+        if res[k] == "⬛" and guess[k] in left:
+            res[k] = "🟨"
+            left.remove(guess[k])
+    return "".join(res)
+
+
+@bot.hybrid_command(name="wordle", aliases=["wd"], description="Wordle: guess the 5-letter word in 6 tries")
+@commands.guild_only()
+async def wordle_cmd(ctx):
+    answer, rows = random.choice(WORDLE), []
+
+    def board(note):
+        return gem("🟩 WORDLE", "\n".join(rows) + ("\n" if rows else "") + note, f"Guess {len(rows)}/6 · any 5-letter word · quit to stop")
+
+    msg = await ctx.send(embed=board("Type a 5-letter word in chat."))
+    chk = lambda m: m.author.id == ctx.author.id and m.channel.id == ctx.channel.id and m.content.strip().isalpha() and (
+        len(m.content.strip()) == 5 or m.content.strip().lower() == "quit")
+    while len(rows) < 6:
+        try:
+            m = await bot.wait_for("message", check=chk, timeout=90)
+        except asyncio.TimeoutError:
+            return await msg.edit(embed=gem("🟩 WORDLE", f"⏰ Time's up! It was **{answer.upper()}**."))
+        g = m.content.strip().lower()
+        if g == "quit":
+            return await msg.edit(embed=gem("🟩 WORDLE", f"🏳️ It was **{answer.upper()}**."))
+        rows.append(f"{wordle_score(g, answer)}  `{g.upper()}`")
+        if g == answer:
+            return await msg.edit(embed=gem("🟩 WORDLE", "\n".join(rows) + f"\n\n🎉 Solved in **{len(rows)}**!"))
+        await msg.edit(embed=board("Keep going!"))
+    await msg.edit(embed=gem("🟩 WORDLE", "\n".join(rows) + f"\n\n💀 It was **{answer.upper()}**."))
+
+
+# ================= 18-20. GROUP RACES: first to type it wins =================
+async def _race(ctx, title: str, prompt: str, check_text, seconds: int, intro: str):
+    if ctx.channel.id in G_CHAN:
+        await ctx.send("❌ A race is already running in this channel.")
+        return "busy", 0.0
+    G_CHAN.add(ctx.channel.id)
+    try:
+        await ctx.send(embed=gem(title, f"{intro}\n\n{prompt}", f"{seconds} seconds · first correct message wins"))
+        t0 = time.monotonic()
+        try:
+            m = await bot.wait_for("message", timeout=seconds, check=lambda m: (
+                not m.author.bot and m.channel.id == ctx.channel.id and check_text(m.content.strip().lower())))
+        except asyncio.TimeoutError:
+            return None, 0.0
+        return m, time.monotonic() - t0
+    finally:
+        G_CHAN.discard(ctx.channel.id)
+
+
+SCRAMBLE = ["rocket", "planet", "garden", "monkey", "guitar", "window", "castle", "pirate", "dragon", "silver",
+            "bridge", "forest", "orange", "pencil", "turtle", "wizard", "magnet", "violin", "jungle", "puzzle"]
+
+
+@bot.hybrid_command(name="scramble", aliases=["unscramble"], description="Unscramble the word: first to type it wins")
+@commands.guild_only()
+async def scramble_cmd(ctx):
+    word = random.choice(SCRAMBLE)
+    letters = list(word)
+    while "".join(letters) == word:
+        random.shuffle(letters)
+    m, t = await _race(ctx, "🔤 SCRAMBLE", f"# {' '.join(letters).upper()}", lambda s: s == word, 25, "Unscramble the word!")
+    if m == "busy":
+        return
+    if m is None:
+        return await ctx.send(f"⌛ Nobody got it. The word was **{word}**.")
+    await ctx.send(f"🏆 {m.author.mention} unscrambled **{word}** in **{t:.1f}s**!")
+
+
+@bot.hybrid_command(name="mathrace", aliases=["mr"], description="Math race: first correct answer wins")
+@commands.guild_only()
+async def mathrace_cmd(ctx):
+    a, b, c = random.randint(6, 19), random.randint(3, 12), random.randint(10, 99)
+    expr, ans = random.choice([(f"{a} × {b} + {c}", a * b + c), (f"{c} − {a} × {b}", c - a * b), (f"{a} + {b} + {c}", a + b + c)])
+    m, t = await _race(ctx, "🧮 MATH RACE", f"# {expr} = ?", lambda s: s == str(ans), 20, "Solve it (mind the order of operations)!")
+    if m == "busy":
+        return
+    if m is None:
+        return await ctx.send(f"⌛ Nobody solved it. The answer was **{ans}**.")
+    await ctx.send(f"🏆 {m.author.mention} solved it in **{t:.1f}s**! (**{ans}**)")
+
+
+TYPE_LINES = ["the quick brown fox jumps over the lazy dog", "never gonna let a good bug go to waste",
+              "a bot a day keeps the raiders away", "pack my box with five dozen liquor jugs",
+              "slow and steady wins the race", "discord servers are better with friends",
+              "the early bird catches the worm", "practice makes progress not perfection"]
+
+
+@bot.hybrid_command(name="typerace", aliases=["tr"], description="Typing race: first to type the sentence wins")
+@commands.guild_only()
+async def typerace_cmd(ctx):
+    line = random.choice(TYPE_LINES)
+    shown = "\u200b".join(line)  # invisible characters: copy-paste won't match, typing will
+    m, t = await _race(ctx, "⌨️ TYPE RACE", f"**{shown}**", lambda s: s == line, 40, "Type the sentence exactly (no copy-paste!):")
+    if m == "busy":
+        return
+    if m is None:
+        return await ctx.send("⌛ Nobody finished in time.")
+    wpm = (len(line) / 5) / (t / 60)
+    await ctx.send(f"🏆 {m.author.mention} typed it in **{t:.1f}s** (**{wpm:.0f} WPM**)!")
+
+
+# ================= GAME LIST =================
+GAME_LIST = [
+    ("blackout @user", "⚡ Blackout Duel (2p)"), ("tictactoe @user", "❌⭕ Tic-Tac-Toe (2p)"),
+    ("connect4 @user", "🔴🟡 Connect Four (2p)"), ("quickdraw @user", "🤠 Quick Draw reaction duel (2p)"),
+    ("rps", "🪨📄✂️ Rock Paper Scissors vs bot"), ("blackjack", "🃏 Blackjack"),
+    ("lightsout", "💡 Lights Out puzzle"), ("mines", "💣 Minesweeper"), ("memory", "🧠 Memory match"),
+    ("simon", "🎵 Simon sequence memory"), ("trivia", "❓ Trivia (5 questions)"),
+    ("wyr", "🤔 Would You Rather (everyone votes)"), ("slots", "🎰 Slot machine"), ("flip [heads|tails]", "🪙 Coin flip"),
+    ("eightball <question>", "🎱 Magic 8-ball"), ("guess", "🔢 Number guess"), ("hangman", "🪢 Hangman"),
+    ("wordle", "🟩 Wordle"), ("scramble", "🔤 Word scramble race"), ("mathrace", "🧮 Math race"),
+    ("typerace", "⌨️ Typing race"),
+]
+
+
+@bot.hybrid_command(name="games", aliases=["arcade"], description="List every game")
+@commands.guild_only()
+async def games_cmd(ctx):
+    p = get_guild_prefix(ctx.guild)
+    await ctx.send(embed=gem("🎮 ARCADE", "\n".join(f"▸ `{p}{c}` ⟶ {d}" for c, d in GAME_LIST),
+                             "Tip: run typing games in a channel marked safe (automod safe add) so spam checks stay out of the way"))
 
 
 # ---------------- error handling ----------------
