@@ -130,6 +130,45 @@ def px(obj=None) -> str:
     return get_guild_prefix(getattr(obj, "guild", obj) if obj is not None else None)
 
 
+# ---------------- sci-fi theme ----------------
+SCI_CYAN = discord.Color(0x00E5FF)
+SCI_GREEN = discord.Color(0x39FFA0)
+SCI_RED = discord.Color(0xFF4D7A)
+SCI_AMBER = discord.Color(0xFFC24A)
+_SCI_KINDS = (("ok", "▰▰▰ COMPLETE", SCI_GREEN, ("✅", "🟢", "🔓", "✔")),
+              ("bad", "▲ ERROR", SCI_RED, ("❌", "🚫", "⛔", "🔴")),
+              ("warn", "△ WARNING", SCI_AMBER, ("⚠️", "⚠", "⏳")))
+
+
+def sf(text: str, title: Optional[str] = None) -> discord.Embed:
+    """Turn a plain reply into a sci-fi styled embed (colour and header follow the leading status emoji)."""
+    text = str(text).strip()
+    head, color = "◈ SYSTEM", SCI_CYAN
+    for _, h, c, marks in _SCI_KINDS:
+        hit = next((m for m in marks if text.startswith(m)), None)
+        if hit:
+            head, color, text = h, c, text[len(hit):].lstrip()
+            break
+    e = discord.Embed(title=title or head, description=text[:4000], color=color)
+    name = (bot.user.name if bot.user else "SENTINEL").upper()
+    e.set_footer(text=f"{name} // SECURE LINK")
+    return e
+
+
+_orig_ctx_send = commands.Context.send
+
+
+async def _sci_send(self, content=None, **kw):
+    """Plain-text command replies go out as sci-fi embeds. Messages that already carry an embed/file are untouched."""
+    if isinstance(content, str) and content.strip() and not any(kw.get(k) for k in ("embed", "embeds", "file", "files", "stickers")):
+        kw["embed"] = sf(content)
+        content = None
+    return await _orig_ctx_send(self, content, **kw)
+
+
+commands.Context.send = _sci_send
+
+
 def _get_prefix(bot_, message):
     return commands.when_mentioned_or(get_guild_prefix(message.guild))(bot_, message)
 
@@ -442,6 +481,7 @@ def gcfg(guild_id: int) -> dict:
     g.setdefault("blacklist", {})    # user_id -> {name, display, avatar, reason, by, ts, alt_of}
     g.setdefault("prefix", None)     # custom prefix (None = default)
     g.setdefault("exempt_staff", False)  # True = mods with Manage Messages are exempt from auto-mod
+    g.setdefault("safe_channels", [])  # channel/category ids where flood + duplicate spam checks are skipped
     g.setdefault("limits", {})       # per-server overrides of the auto-mod limits below
     g.setdefault("history", [])      # newest-first threat-log entries, kept across restarts
     g.setdefault("verify", {"enabled": False, "role": None, "channel": None})
@@ -522,6 +562,7 @@ async def threat(guild, title, description, color=discord.Color.red(), user=None
     embed = discord.Embed(
         title=title, description=description, color=color, timestamp=discord.utils.utcnow()
     )
+    embed.set_author(name="◈ THREAT FEED")
     if user:
         embed.set_footer(text=f"User ID: {user.id}")
         embed.set_thumbnail(url=user.display_avatar.url)
@@ -588,10 +629,24 @@ def count_mentions(message: discord.Message) -> int:
     return max(len(MENTION_RE.findall(message.content)), len(message.mentions) + len(message.role_mentions))
 
 
-def spam_reason(message: discord.Message, history: deque, now: float, mention_burst: int = 0):
+def is_safe_channel(ch) -> bool:
+    """True if the channel (or its parent channel / category, for threads) is a spam safe haven."""
+    ids = gcfg(ch.guild.id)["safe_channels"]
+    if not ids:
+        return False
+    check = {ch.id, getattr(ch, "category_id", None)}
+    parent = getattr(ch, "parent", None)  # threads
+    if parent:
+        check |= {parent.id, getattr(parent, "category_id", None)}
+    return bool(check & set(ids))
+
+
+def spam_reason(message: discord.Message, history: deque, now: float, mention_burst: int = 0, safe: bool = False):
     gid = message.guild.id
     if count_mentions(message) >= lim(gid, "MENTION_LIMIT"):
         return "Mass mention"
+    if safe:  # safe-haven channel: only mass mentions (and invites, handled earlier) are still enforced
+        return None
     if mention_burst >= lim(gid, "MENTION_BURST_LIMIT"):
         return "Mention spam"
     fast = sum(1 for ts, _ in history if ts >= now - lim(gid, "FLOOD_WINDOW"))
@@ -769,9 +824,11 @@ async def on_message(message: discord.Message):
 
     key = (message.guild.id, member.id)
     now = time.time()
+    safe = is_safe_channel(message.channel)
     history = recent_msgs[key]
-    history.append((now, message))
-    prune(history, CLEAR_HISTORY_SECONDS, key=lambda x: x[0])
+    if not safe:  # safe-haven messages never count towards flooding elsewhere
+        history.append((now, message))
+        prune(history, CLEAR_HISTORY_SECONDS, key=lambda x: x[0])
 
     # Invite spam
     codes = {c.lower() for c in INVITE_RE.findall(message.content)}
@@ -793,13 +850,13 @@ async def on_message(message: discord.Message):
     # Mentions across messages (catches "@x@x@x@x" repeated message after message)
     n = count_mentions(message)
     mh = mention_hits[key]
-    if n:
+    if n and not safe:
         mh.append((now, n))
     prune(mh, lim(message.guild.id, "MENTION_BURST_WINDOW"), key=lambda x: x[0])
     burst = sum(c for _, c in mh)
 
     # Flooding / duplicates / mass mentions
-    reason = spam_reason(message, history, now, burst)
+    reason = spam_reason(message, history, now, burst, safe)
     if reason:
         mh.clear()
         await punish(member, reason, message.content)
@@ -1019,7 +1076,7 @@ async def purge(ctx, amount: int):
     deleted = await ctx.channel.purge(limit=amount + 1)
     await ctx.send(f"🧹 Deleted {len(deleted) - 1} message(s).", delete_after=4)
     await threat(ctx.guild, "🧹 Purge", f"**Channel:** {ctx.channel.mention}\n**By:** {ctx.author.mention}\n"
-                 f"**Messages:** {len(deleted) - 1}", color=discord.Color.blurple())
+                 f"**Messages:** {len(deleted) - 1}", color=SCI_CYAN)
 
 
 @bot.command(help="Lock this channel for @everyone.  ₹lock")
@@ -1085,7 +1142,7 @@ async def role_add(ctx, member: discord.Member, role: discord.Role):
     await member.add_roles(role, reason=f"By {ctx.author}")
     await ctx.send(f"✅ Added **{role.name}** to {member.mention}.")
     await threat(ctx.guild, "➕ Role added", f"**Role:** {role.mention}\n**User:** {member.mention}\n"
-                 f"**By:** {ctx.author.mention}", color=discord.Color.blurple(), user=member)
+                 f"**By:** {ctx.author.mention}", color=SCI_CYAN, user=member)
 
 
 @role.command(name="remove")
@@ -1096,7 +1153,7 @@ async def role_remove(ctx, member: discord.Member, role: discord.Role):
     await member.remove_roles(role, reason=f"By {ctx.author}")
     await ctx.send(f"✅ Removed **{role.name}** from {member.mention}.")
     await threat(ctx.guild, "➖ Role removed", f"**Role:** {role.mention}\n**User:** {member.mention}\n"
-                 f"**By:** {ctx.author.mention}", color=discord.Color.blurple(), user=member)
+                 f"**By:** {ctx.author.mention}", color=SCI_CYAN, user=member)
 
 
 async def apply_role_move(ctx, role: discord.Role, new_pos: int, desc: str):
@@ -1113,7 +1170,7 @@ async def apply_role_move(ctx, role: discord.Role, new_pos: int, desc: str):
     await role.edit(position=new_pos, reason=f"Moved by {ctx.author}")
     await ctx.send(f"✅ {desc} (position {old} → {new_pos}).", allowed_mentions=discord.AllowedMentions.none())
     await threat(ctx.guild, "↕️ Role moved", f"**Role:** {role.mention}\n**From:** {old} → **To:** {new_pos}\n"
-                 f"**By:** {ctx.author.mention}", color=discord.Color.blurple())
+                 f"**By:** {ctx.author.mention}", color=SCI_CYAN)
 
 
 @bot.command(help="Move a role to a position.  ₹moverole @role <position>  (1 = lowest)")
@@ -1437,7 +1494,7 @@ async def userinfo(ctx, member: discord.Member = None):
 @bot.command(help="Server stats.  ₹serverinfo")
 async def serverinfo(ctx):
     gd = ctx.guild
-    e = discord.Embed(title=gd.name, color=discord.Color.blurple())
+    e = discord.Embed(title=gd.name, color=SCI_CYAN)
     e.add_field(name="Members", value=gd.member_count)
     e.add_field(name="Channels", value=len(gd.channels))
     e.add_field(name="Roles", value=len(gd.roles))
@@ -2398,6 +2455,7 @@ def help_pages(p: str):
             ("trust|untrust @user", "exempt from auto-mod"),
             ("automod", "show auto-mod limits"),
             ("automod exemptstaff on|off", "exempt mods from auto-mod"),
+            ("automod safe [add|remove #channel]", "spam safe-haven channels (bot cmds, gambling)"),
             ("automod set|reset <limit> [value]", "tune limits for this server"),
             ("history [count]", "recent threats (saved across restarts)"),
         ]),
@@ -2431,31 +2489,33 @@ def help_pages(p: str):
 
 def _help_line(p: str, usage: str, desc: str) -> str:
     cmd = usage if usage.startswith("/") else f"{p}{usage}"
-    return f"`{cmd}` — {desc}"
+    return f"▸ `{cmd}` ⟶ {desc}"
 
 
 def help_embed(idx: int, p: str) -> discord.Embed:
     pages = help_pages(p)
     emoji, title, rows = pages[idx]
-    name = bot.user.name if bot.user else "Help"
+    name = (bot.user.name if bot.user else "Help").upper()
+    total = sum(len(r) for _, _, r in pages)
     if idx == 0:
-        cats = "\n".join(f"{i}. {e} {t} — {len(r)} cmds" for i, (e, t, r) in enumerate(pages, 1))
+        mods = "\n".join(f"[{i:02d}] {t.upper().ljust(14, '·')} {len(r):>2}" for i, (e_, t, r) in enumerate(pages))
         e = discord.Embed(
-            title=f"{emoji} {name} — Help",
-            description=(f"**Prefix:** `{p}` · Slash commands also available.\n"
-                         f"Use **Prev / Next** to browse categories, or pick one from the menu.\n"
-                         f"Or search: `{p}help mute someone`\n\n"
-                         f"📚 **Categories**\n{cats}"),
-            color=discord.Color.blurple(),
+            title=f"◤ {name} // COMMAND MATRIX ◢",
+            description=(f"```\n> SYSTEM ONLINE\n> PREFIX   : {p}  (slash commands too)\n"
+                         f"> MODULES  : {len(pages)}\n> COMMANDS : {total}\n```"
+                         f"**◈ MODULES**\n```\n{mods}\n```"
+                         f"Use the selector or **PREV / NEXT** to switch modules.\n"
+                         f"Scan for a command: `{p}help mute someone`"),
+            color=SCI_CYAN,
         )
-        e.add_field(name="🏠 Home commands", value="\n".join(_help_line(p, u, d) for u, d in rows), inline=False)
+        e.add_field(name="◈ MODULE 00 // CORE", value="\n".join(_help_line(p, u, d) for u, d in rows), inline=False)
     else:
         e = discord.Embed(
-            title=f"{emoji} {title} — {len(rows)} cmds",
+            title=f"◈ MODULE {idx:02d} // {title.upper()}",
             description="\n".join(_help_line(p, u, d) for u, d in rows),
-            color=discord.Color.blurple(),
+            color=SCI_CYAN,
         )
-    e.set_footer(text=f"{name} · {len(pages)} categories · Page {title}")
+    e.set_footer(text=f"{name} // MODULE {idx:02d}/{len(pages) - 1:02d} · {len(rows)} COMMANDS")
     return e
 
 
@@ -2468,8 +2528,8 @@ class HelpView(discord.ui.View):
         self.message = None
         pages = help_pages(prefix)
         self.select = discord.ui.Select(
-            placeholder="Pick a category…",
-            options=[discord.SelectOption(label=t, value=str(i), emoji=e, description=f"{len(r)} cmds")
+            placeholder="⟡ SELECT MODULE…",
+            options=[discord.SelectOption(label=t, value=str(i), emoji=e, description=f"{len(r)} commands")
                      for i, (e, t, r) in enumerate(pages)],
             row=0,
         )
@@ -2490,15 +2550,15 @@ class HelpView(discord.ui.View):
     async def on_select(self, interaction: discord.Interaction):
         await self._go(interaction, int(self.select.values[0]))
 
-    @discord.ui.button(label="Prev", emoji="◀️", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="PREV", emoji="◀️", style=discord.ButtonStyle.secondary, row=1)
     async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._go(interaction, self.idx - 1)
 
-    @discord.ui.button(label="Home", style=discord.ButtonStyle.primary, row=1)
+    @discord.ui.button(label="⌂ HOME", style=discord.ButtonStyle.primary, row=1)
     async def home_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._go(interaction, 0)
 
-    @discord.ui.button(label="Next", emoji="▶️", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="NEXT", emoji="▶️", style=discord.ButtonStyle.secondary, row=1)
     async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._go(interaction, self.idx + 1)
 
@@ -2526,8 +2586,8 @@ async def help_cmd(ctx, *, query: Optional[str] = None):
         cmd = bot.get_command(q) if len(q.split()) <= 3 else None
         if cmd and not cmd.hidden and (cmd.qualified_name == q or q in cmd.aliases):
             text = (cmd.help or cmd.description or "No description.").replace("₹", p)
-            e = discord.Embed(title=f"{p}{cmd.qualified_name} {cmd.signature}".strip(), description=text,
-                              color=discord.Color.blurple())
+            e = discord.Embed(title=f"◈ COMMAND // {p}{cmd.qualified_name} {cmd.signature}".strip(), description=text,
+                              color=SCI_CYAN)
             if cmd.aliases:
                 e.add_field(name="Aliases", value=" ".join(f"`{p}{a}`" for a in cmd.aliases))
             return await ctx.send(embed=e)
@@ -2541,10 +2601,10 @@ async def help_cmd(ctx, *, query: Optional[str] = None):
                     scored.append((score, _help_line(p, usage, desc)))
         scored.sort(key=lambda x: -x[0])
         if not scored:
-            return await ctx.send(f"No matches for **{query[:80]}**. Try `{p}help` to browse everything.")
+            return await ctx.send(f"⚠️ NO SIGNAL for **{query[:80]}**. Try `{p}help` to browse every module.")
         return await ctx.send(embed=discord.Embed(
-            title=f"🔎 Results for “{query[:60]}”",
-            description="\n".join(line for _, line in scored[:6]), color=discord.Color.blurple()))
+            title=f"◈ SCAN RESULTS // “{query[:60]}”",
+            description="\n".join(line for _, line in scored[:6]), color=SCI_CYAN))
     view = HelpView(ctx.author.id, p)
     view.message = await ctx.send(embed=help_embed(0, p), view=view)
 
@@ -2619,10 +2679,10 @@ CHANGELOG = [
 def whatsnew_embed(i: int) -> discord.Embed:
     title, items = CHANGELOG[i]
     last = i == len(CHANGELOG) - 1
-    e = discord.Embed(title=f"📰 Update {i + 1}/{len(CHANGELOG)} — {title}",
-                      description="\n".join(f"• {x}" for x in items),
-                      color=discord.Color.gold() if last else discord.Color.blurple())
-    e.set_footer(text="Newest update" if last else "Oldest to newest · use Next or Latest")
+    e = discord.Embed(title=f"◈ UPDATE LOG {i + 1:02d}/{len(CHANGELOG):02d} // {title.upper()}",
+                      description="\n".join(f"▸ {x}" for x in items),
+                      color=discord.Color.gold() if last else SCI_CYAN)
+    e.set_footer(text="LATEST BUILD" if last else "ARCHIVE · oldest to newest · use Next or Latest")
     return e
 
 
@@ -2641,15 +2701,15 @@ class WhatsNewView(discord.ui.View):
         self.idx = max(0, min(idx, len(CHANGELOG) - 1))
         await interaction.response.edit_message(embed=whatsnew_embed(self.idx), view=self)
 
-    @discord.ui.button(label="Prev", emoji="◀️", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="PREV", emoji="◀️", style=discord.ButtonStyle.secondary)
     async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._go(interaction, self.idx - 1)
 
-    @discord.ui.button(label="Next", emoji="▶️", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="NEXT", emoji="▶️", style=discord.ButtonStyle.secondary)
     async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._go(interaction, self.idx + 1)
 
-    @discord.ui.button(label="Latest", emoji="⏭️", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="LATEST", emoji="⏭️", style=discord.ButtonStyle.primary)
     async def latest_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._go(interaction, len(CHANGELOG) - 1)
 
@@ -2793,7 +2853,7 @@ async def ping(ctx):
 async def botinfo(ctx):
     """Bot stats.  ₹botinfo"""
     up = fmt_duration(int(time.time() - START_TIME))
-    e = discord.Embed(title=str(bot.user), color=discord.Color.blurple())
+    e = discord.Embed(title=str(bot.user), color=SCI_CYAN)
     e.set_thumbnail(url=bot.user.display_avatar.url)
     e.add_field(name="Servers", value=len(bot.guilds))
     e.add_field(name="Users", value=sum(g.member_count or 0 for g in bot.guilds))
@@ -2841,7 +2901,7 @@ async def roleinfo(ctx, role: discord.Role):
 async def channelinfo(ctx, channel: Optional[discord.TextChannel] = None):
     """Channel info.  ₹channelinfo [#channel]"""
     ch = channel or ctx.channel
-    e = discord.Embed(title=f"#{ch.name}", description=ch.topic or "", color=discord.Color.blurple())
+    e = discord.Embed(title=f"#{ch.name}", description=ch.topic or "", color=SCI_CYAN)
     e.add_field(name="ID", value=ch.id)
     e.add_field(name="Category", value=ch.category.name if ch.category else "None")
     e.add_field(name="Slowmode", value="off" if not ch.slowmode_delay else fmt_duration(ch.slowmode_delay))
@@ -3010,13 +3070,13 @@ class VerifySyncConfirm(discord.ui.View):
         self.stop()
         guild = self.ctx.guild
         if guild.id in verify_sync_running:
-            return await interaction.response.edit_message(content="⏳ A sync is already running.", view=None)
+            return await interaction.response.edit_message(content=None, embed=sf("⏳ A sync is already running."), view=None)
         verify_sync_running.add(guild.id)
-        await interaction.response.edit_message(content="🔄 Syncing roles…", view=None)
+        await interaction.response.edit_message(content=None, embed=sf("🔄 Syncing roles…"), view=None)
 
         async def progress(d, t):
             try:
-                await interaction.edit_original_response(content=f"🔄 Syncing roles… {d}/{t}")
+                await interaction.edit_original_response(content=None, embed=sf(f"🔄 Syncing roles… {d}/{t}"))
             except discord.HTTPException:
                 pass
         try:
@@ -3024,19 +3084,19 @@ class VerifySyncConfirm(discord.ui.View):
         finally:
             verify_sync_running.discard(guild.id)
         if r.get("error"):
-            return await interaction.edit_original_response(content=f"❌ {r['error']}")
+            return await interaction.edit_original_response(content=None, embed=sf(f"❌ {r['error']}"))
         txt = (f"✅ **Sync done.** Removed Unverified from **{len(r['remove'])}** verified member(s), "
                f"gave it to **{len(r['add'])}** unverified member(s). ({r['ok']} ok)")
         if r["failed"]:
             txt += f"\n⚠️ {r['failed']} failed (check my role position / Manage Roles)."
-        await interaction.edit_original_response(content=txt)
+        await interaction.edit_original_response(content=None, embed=sf(txt))
         await threat(guild, "🔄 Verify sync", f"By {self.ctx.author.mention}. -{len(r['remove'])} / +{len(r['add'])} Unverified.",
                      color=discord.Color.orange())
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.stop()
-        await interaction.response.edit_message(content="Cancelled. Nothing was changed.", view=None)
+        await interaction.response.edit_message(content=None, embed=sf("Cancelled. Nothing was changed."), view=None)
 
 
 async def verify_pass(member: discord.Member, kind: str) -> str:
@@ -3194,19 +3254,19 @@ class VerifyLockConfirm(discord.ui.View):
     @discord.ui.button(label="Lock now", emoji="🔒", style=discord.ButtonStyle.danger)
     async def go(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.stop()
-        await interaction.response.edit_message(content="🔒 Locking channels…", view=None)
+        await interaction.response.edit_message(content=None, embed=sf("🔒 Locking channels…"), view=None)
         ok, failed = await verify_lock(self.ctx.guild)
         txt = f"✅ **Locked.** Unverified members now only see the verify channel ({ok} channel(s) updated)."
         if failed:
             txt += f"\n⚠️ {failed} channel(s) failed. I need **Manage Channels** / **Manage Permissions** there."
-        await interaction.edit_original_response(content=txt)
+        await interaction.edit_original_response(content=None, embed=sf(txt))
         await threat(self.ctx.guild, "🔒 Verification lock", f"By {self.ctx.author.mention}. {ok} channel(s) updated.",
                      color=discord.Color.orange())
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.stop()
-        await interaction.response.edit_message(content="Cancelled. Nothing was changed.", view=None)
+        await interaction.response.edit_message(content=None, embed=sf("Cancelled. Nothing was changed."), view=None)
 
 
 @bot.hybrid_group(name="verify", fallback="status", description="Verification game for new members")
@@ -3349,7 +3409,7 @@ async def verify_disable(ctx):
 async def automod_cmd(ctx):
     gid = ctx.guild.id
     g = gcfg(gid)
-    e = discord.Embed(title="🤖 Auto-mod", color=discord.Color.blurple())
+    e = discord.Embed(title="🤖 Auto-mod", color=SCI_CYAN)
     e.add_field(name="Anti-raid", value="🟢 ON" if g["enabled"] else f"🔴 OFF — `/antiraid enable`", inline=False)
     e.add_field(name="Mods exempt?", value="Yes (Manage Messages)" if g["exempt_staff"]
                 else "No — only admins, trusted members and owners", inline=False)
@@ -3361,6 +3421,45 @@ async def automod_cmd(ctx):
     e.add_field(name="Punishment", value=f"Mute {lim(gid, 'MUTE_MINUTES')}m + clear last {CLEAR_HISTORY_SECONDS // 60}m of messages")
     e.add_field(name="Trusted", value=f"{len(g['trusted'])} member(s)")
     await ctx.send(embed=e)
+
+
+@automod_cmd.group(name="safe", invoke_without_command=True,
+                   help="Spam safe-haven channels (bot commands, gambling...).  ₹automod safe add|remove #channel")
+@commands.has_permissions(manage_guild=True)
+async def automod_safe(ctx):
+    ids = gcfg(ctx.guild.id)["safe_channels"]
+    items = [c.mention if isinstance(c, discord.TextChannel) else f"**{c.name}** (category)"
+             for c in (ctx.guild.get_channel(i) for i in ids) if c]
+    await ctx.send("🛟 **Spam safe havens:** " + (", ".join(items) if items else "none") +
+                   f"\nFlood, duplicate and mention-burst checks are skipped there. Invite links and mass mentions are still blocked.\n"
+                   f"`{px(ctx)}automod safe add #channel` · `{px(ctx)}automod safe remove #channel` (a category covers all its channels).",
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
+@automod_safe.command(name="add", help="Make a channel or category a spam safe haven.  ₹automod safe add #channel")
+@commands.has_permissions(manage_guild=True)
+async def automod_safe_add(ctx, channel: discord.abc.GuildChannel):
+    if not isinstance(channel, (discord.TextChannel, discord.CategoryChannel, discord.ForumChannel)):
+        return await ctx.send("❌ Pick a text channel or a category.")
+    ids = gcfg(ctx.guild.id)["safe_channels"]
+    if channel.id in ids:
+        return await ctx.send("Already a safe haven.")
+    ids.append(channel.id)
+    save_config()
+    await ctx.send(f"🛟 {channel.mention if hasattr(channel, 'mention') else channel.name} is now a spam safe haven.",
+                   allowed_mentions=discord.AllowedMentions.none())
+    await threat(ctx.guild, "🛟 Safe haven added", f"{channel.name} by {ctx.author.mention}.", color=discord.Color.green())
+
+
+@automod_safe.command(name="remove", help="Stop treating a channel as a safe haven.  ₹automod safe remove #channel")
+@commands.has_permissions(manage_guild=True)
+async def automod_safe_remove(ctx, channel: discord.abc.GuildChannel):
+    ids = gcfg(ctx.guild.id)["safe_channels"]
+    if channel.id not in ids:
+        return await ctx.send("That isn't a safe haven.")
+    ids.remove(channel.id)
+    save_config()
+    await ctx.send(f"✅ {channel.name} is protected by anti-spam again.")
 
 
 @automod_cmd.command(name="exemptstaff", help="Exempt mods (Manage Messages) from auto-mod.  ₹automod exemptstaff on|off")
@@ -3408,7 +3507,7 @@ async def history_cmd(ctx, count: int = 10):
     items = gcfg(ctx.guild.id)["history"][:max(1, min(count, 25))]
     if not items:
         return await ctx.send("All quiet. Nothing has been logged yet.")
-    e = discord.Embed(title="📜 Recent threats", color=discord.Color.blurple())
+    e = discord.Embed(title="📜 Recent threats", color=SCI_CYAN)
     for i in items:
         e.add_field(name=f"{i['title']} · <t:{i['t']}:R>", value=i["text"][:200] or "—", inline=False)
     await ctx.send(embed=e)
