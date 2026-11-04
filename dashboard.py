@@ -205,6 +205,7 @@ def setup(app, bot, ns):
             "trusted": [{"id": str(u), "name": member_name(guild, u)} for u in g["trusted"]],
             "categories": [{"id": str(c.id), "name": c.name} for c in guild.categories],
             "safe": safe_list(guild),
+            "structure": safe_structure(guild),
             "counts": {"warned": len(g["warns"]), "blacklisted": len(g["blacklist"]),
                        "quarantined": len(g["quarantined"])},
             "quarantined": [{"id": str(u), "name": member_name(guild, int(u))} for u in g["quarantined"]],
@@ -294,6 +295,19 @@ def setup(app, bot, ns):
         ns["save_config"]()
         return web.json_response({"ok": True})
 
+    def safe_structure(guild):
+        ok = (discord.TextChannel, discord.ForumChannel)
+        groups = []
+        top = sorted((c for c in guild.channels if isinstance(c, ok) and c.category is None), key=lambda c: c.position)
+        if top:
+            groups.append({"id": None, "name": "", "channels": [{"id": str(c.id), "name": c.name} for c in top]})
+        for cat in guild.categories:
+            chans = [c for c in cat.channels if isinstance(c, ok)]
+            if chans:
+                groups.append({"id": str(cat.id), "name": cat.name,
+                               "channels": [{"id": str(c.id), "name": c.name} for c in chans]})
+        return groups
+
     def safe_list(guild):
         out = []
         for i in ns["gcfg"](guild.id)["safe_channels"]:
@@ -306,6 +320,8 @@ def setup(app, bot, ns):
     async def safe_cfg(req, s, guild):
         body = await req.json()
         ids = ns["gcfg"](guild.id)["safe_channels"]
+        if body.get("clear"):
+            ids.clear()
         a, r_ = str(body.get("add", "")).strip(), str(body.get("remove", "")).strip()
         if a.isdigit():
             c = guild.get_channel(int(a))
@@ -677,7 +693,7 @@ out:'<path d="M9 4H5v16h4M16 8l4 4-4 4M20 12H9"/>',arrow:'<path d="M5 12h14M13 6
 const ic=n=>`<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
 const NAV=[['PROTECTION & RECOVERY',[['antiraid','Anti-Raid','siren'],['antinuke','Anti-Nuke','shield'],['watch','Risk Watchlist','alert'],['quarantine','Quarantine','lock'],['verify','Verification','shield'],['members','Members','users'],['warnings','Warnings','alert']]],
 ['OVERVIEW',[['summary','Summary','grid'],['feed','Threat Feed','pulse'],['updates','Updates','spark']]],
-['CONFIGURE',[['trusted','Trusted Members','users'],['safe','Safe Channels','shield'],['settings','Settings','cog'],['limits','Detection Limits','sliders']]]];
+['CONFIGURE',[['trusted','Trusted Members','users'],['safe','Channel Protection','shield'],['settings','Settings','cog'],['limits','Detection Limits','sliders']]]];
 const kind=t=>/🚨|🔒|🛡️|⚠️|🔴/.test(t)?'bad':/🟢|🔓|📋|✅/.test(t)?'ok':'';
 const fmtUp=s=>{const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+'d ':'')+h+'h '+m+'m'};
 const evHtml=e=>`<div class="ev ${kind(e.title)}"><time>${new Date(e.t*1000).toLocaleString()}</time><b>${esc(e.title)}</b><div class="mut">${esc(e.text)}</div></div>`;
@@ -741,8 +757,14 @@ feed:()=>head('Threat Feed','Saved history: the latest 200 entries, kept across 
 updates:()=>head('Updates','Oldest to newest, same as /whatsnew.')+panel('What’s new','',ME.changelog.map((c,i)=>`<details ${i===ME.changelog.length-1?'open':''}><summary><b>Update ${i+1} — ${esc(c.title)}</b></summary><ul>${c.items.map(x=>`<li>${esc(x).replace(/`([^`]+)`/g,'<span class="mono">$1</span>')}</li>`).join('')}</ul></details>`).join('')),
 trusted:()=>head('Trusted Members','Skipped by auto-mod.')+panel('Trusted members','',`<div class="chips">${G.trusted.length?G.trusted.map(t=>`<span class="chip">${esc(t.name)} <span class="mono mut">${t.id}</span><button data-act="untrust" data-id="${t.id}" aria-label="Remove">✕</button></span>`).join(''):'<span class="mut">No one yet.</span>'}</div>
  <p style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px"><input type="text" id="tid" placeholder="User ID" inputmode="numeric"> <button data-act="trustadd">Add</button></p>`),
-safe:()=>head('Safe Channels','Spam safe havens: bot commands, gambling, games.')+panel('Safe-haven channels','Flood, duplicate and mention-burst checks are skipped here. Invite links and mass mentions are still blocked. A category covers all its channels.',`<div class="chips">${G.safe.length?G.safe.map(t=>`<span class="chip">${t.category?'📁 ':'#'}${esc(t.name)}<button data-act="safedel" data-id="${t.id}" aria-label="Remove">✕</button></span>`).join(''):'<span class="mut">None yet.</span>'}</div>
- <p style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px"><select id="sid"><option value="">(choose)</option>${G.categories.map(c=>`<option value="${c.id}">📁 ${esc(c.name)}</option>`).join('')}${G.channels.map(c=>`<option value="${c.id}">#${esc(c.name)}</option>`).join('')}</select> <button data-act="safeadd">Add</button></p>`),
+safe:()=>{const S=new Set(G.safe.map(t=>t.id)),total=G.structure.reduce((n,g)=>n+g.channels.length,0),
+ off=G.structure.reduce((n,g)=>n+g.channels.filter(c=>S.has(c.id)||(g.id&&S.has(g.id))).length,0),
+ tog=(id,on,dis)=>`<button class="switch ${on?'on':''}" role="switch" aria-checked="${on}" ${dis?'disabled':''} data-act="safetog" data-id="${id}" data-on="${on?1:0}" aria-label="Auto-mod"><i></i></button>`,
+ stat=(on,via)=>on?'<span class="mono" style="color:var(--ok)">AUTO-MOD ON</span>':`<span class="mono" style="color:var(--warn)">${via?'SAFE · VIA CATEGORY':'SAFE HAVEN'}</span>`;
+ return head('Channel Protection','Pick where auto-mod is active. Switch a channel off to make it a spam safe haven.')+
+ `<div class="tiles"><div>Protected<b>${total-off}</b></div><div>Safe havens<b>${off}</b></div><div>Channels<b>${total}</b></div><div>Categories<b>${G.structure.filter(g=>g.id).length}</b></div></div>`+
+ panel('Find a channel','Safe havens skip flood, duplicate and mention-burst checks. Invite links and mass mentions are still blocked.',`<label class="search">${ic('search')}<input type="text" id="sq" placeholder="Filter channels…" oninput="sfilter(this.value)" autocomplete="off"></label><p class="btns" style="margin-top:0"><button class="green" data-act="safeclear">Turn auto-mod on everywhere</button></p>`)+
+ G.structure.map(g=>{const gs=g.id&&S.has(g.id);return `<section class="panel sfgrp"><div class="ph"><div><h2 class="h2">${g.id?'📁 '+esc(g.name):'No category'}</h2>${g.id?'<p class="sub">Switch the whole category at once.</p>':''}</div>${g.id?`<div class="ctl">${stat(!gs)}${tog(g.id,!gs)}</div>`:''}</div>${g.channels.map(c=>{const safe=S.has(c.id)||gs;return `<div class="kv sfrow" data-n="${esc(c.name.toLowerCase())}"><b># ${esc(c.name)}</b><div class="ctl">${stat(!safe,gs)}${tog(c.id,!safe,gs)}</div></div>`}).join('')}</section>`}).join('')},
 settings:()=>head('Settings','Log channel, prefix and moderator exemptions.')+panel('Settings','',
  `<label class="f" for="logch">Threat-log channel</label><select id="logch"><option value="">(none)</option>${G.channels.map(c=>`<option value="${c.id}" ${c.id===G.log_channel?'selected':''}>#${esc(c.name)}</option>`).join('')}</select>
  <label class="f" for="pfx">Command prefix</label><input type="text" id="pfx" size="6" maxlength="5" value="${esc(G.prefix)}">
@@ -771,6 +793,7 @@ async function runSearch(){const el=$('#mres');if(!el)return;if(mq.trim().length
 function scanHtml(d){const row=i=>`<div class="ev ${i.perms.includes('administrator')?'bad':'warn'}"><b>${esc(i.name)}</b><div class="mut">${i.members!==undefined?i.members+' member(s) · ':''}${esc(i.perms.join(', ').replaceAll('_',' '))}${i.whitelisted===undefined?'':i.whitelisted?' · whitelisted':' · NOT whitelisted'}${i.outranks?' · outranks the bot':''}</div></div>`;
  const part=(t,a)=>`<h3 style="margin:14px 0 8px">${t} (${a.length})</h3>`+(a.length?a.map(row).join(''):'<p class="mut">None.</p>');
  return(d.everyone.length?`<p><span class="tag bad">@everyone has: ${esc(d.everyone.join(', ').replaceAll('_',' '))}</span></p>`:'')+part('Roles',d.roles)+part('Bots',d.bots)+part('Humans (not owner or whitelisted)',d.humans)}
+function sfilter(v){v=v.toLowerCase().trim();document.querySelectorAll('.sfgrp').forEach(g=>{let any=false;g.querySelectorAll('.sfrow').forEach(r=>{const m=!v||r.dataset.n.includes(v);r.style.display=m?'':'none';if(m)any=true});g.style.display=any||!v?'':'none'})}
 function show(){if(!PAGES[page])page='summary';$('#main').innerHTML=PAGES[page]();$('#nav').innerHTML=navHtml();history.replaceState(null,'','#'+gid+'/'+page);if(page==='members')runSearch()}
 async function openGuild(id,pg){gid=id;if(pg&&PAGES[pg])page=pg;scanCache='';G=await api('/api/guild/'+gid);G.checked=new Date().toLocaleString();shell();show();window.scrollTo(0,0);
  clearInterval(timer);timer=setInterval(async()=>{if(document.hidden)return;try{Object.assign(G,await api(`/api/guild/${gid}/state`));G.checked=new Date().toLocaleString();
@@ -809,8 +832,8 @@ app.onclick=async e=>{const b=e.target.closest('[data-act]');if(!b)return;const 
   if(a==='savelim'){const body={};document.querySelectorAll('.lim').forEach(i=>body[i.dataset.key]=i.value);G.limit_rows=await api(p+'/limits',body);$('#saved').textContent='Saved'}
   if(a==='resetlim'){if(!confirm('Reset every limit to the bot default?'))return;G.limit_rows=await api(p+'/limits',{reset:true});show()}
   if(a==='trustadd'){G.trusted=await api(p+'/trusted',{add:$('#tid').value});show()}
-  if(a==='safeadd'&&$('#sid').value){G.safe=await api(p+'/safe',{add:$('#sid').value});show()}
-  if(a==='safedel'){G.safe=await api(p+'/safe',{remove:b.dataset.id});show()}
+  if(a==='safetog'){const y=scrollY,q=$('#sq')?$('#sq').value:'';G.safe=await api(p+'/safe',b.dataset.on==='1'?{add:b.dataset.id}:{remove:b.dataset.id});show();if(q){$('#sq').value=q;sfilter(q)}scrollTo(0,y)}
+  if(a==='safeclear'){if(!confirm('Turn auto-mod on in every channel again?'))return;G.safe=await api(p+'/safe',{clear:true});show()}
   if(a==='untrust'){G.trusted=await api(p+'/trusted',{remove:b.dataset.id});show()}
  }catch(err){if(err.login)loginView();else alert(err.message)}finally{b.disabled=false}};
 init();

@@ -2452,12 +2452,18 @@ def help_pages(p: str):
             ("/antiraid enable|disable", "protection on / off"),
             ("/antiraid lockdown|unlock", "lock / unlock all channels"),
             ("setlog #channel", "set the threat-log channel"),
-            ("trust|untrust @user", "exempt from auto-mod"),
-            ("automod", "show auto-mod limits"),
-            ("automod exemptstaff on|off", "exempt mods from auto-mod"),
-            ("automod safe [add|remove #channel]", "spam safe-haven channels (bot cmds, gambling)"),
-            ("automod set|reset <limit> [value]", "tune limits for this server"),
             ("history [count]", "recent threats (saved across restarts)"),
+        ]),
+        ("🤖", "Auto-Mod", [
+            ("automod", "show every auto-mod limit and what's active"),
+            ("automod safe", "list spam safe-haven channels (bot cmds, gambling)"),
+            ("automod safe add #channel|category", "make it a safe haven: flood/duplicate checks skipped"),
+            ("automod safe remove #channel|category", "turn auto-mod back on there"),
+            ("automod exemptstaff on|off", "exempt mods (Manage Messages) from auto-mod"),
+            ("trust|untrust @user", "exempt one member from auto-mod"),
+            ("automod set <limit> <value>", "tune flood, duplicate, mention, invite, join limits"),
+            ("automod reset [limit]", "reset one limit, or all, to default"),
+            ("dashboard", "Channel Protection page: toggle auto-mod per channel"),
         ]),
         ("🔒", "Security Anti-Nuke", [
             ("/antinuke status|enable|disable", "anti-nuke"),
@@ -2672,6 +2678,21 @@ CHANGELOG = [
         "New joins get an `Unverified` role; `verify lock` hides every channel except the verify channel from it.",
         "Passing removes Unverified and gives the Verified role plus an optional Member role.",
         "The dashboard has a Verification page to switch it on, pick the roles and channel, and lock or unlock.",
+    ]),
+    ("Verify sync", [
+        "`/verify sync` scans the server: removes Unverified from members who already have the Verified role and gives it to everyone without it.",
+        "Shows a preview with counts and asks for confirmation before changing anything.",
+        "Skips bots, the owner and members above my top role. The dashboard has a matching button.",
+    ]),
+    ("Spam safe havens", [
+        "`automod safe add|remove #channel` makes a channel or whole category a spam safe haven (bot commands, gambling).",
+        "Flood, duplicate and mention-burst checks are skipped there. Invite links and mass mentions are still blocked.",
+        "The dashboard's Channel Protection page has an auto-mod switch for every channel and category, plus a filter.",
+    ]),
+    ("Sci-fi makeover", [
+        "The dashboard has a new futuristic HUD look: animated grid, neon glow, glass panels.",
+        "Command replies are now sci-fi embeds, colour-coded for success, error and warning.",
+        "The help centre is a Command Matrix with numbered modules and a new Auto-Mod module.",
     ]),
 ]
 
