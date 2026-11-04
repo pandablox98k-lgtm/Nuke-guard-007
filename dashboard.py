@@ -7,8 +7,8 @@ Render env vars needed:
 Also add  <DASHBOARD_URL>/dashboard/callback  under OAuth2 > Redirects in the Developer Portal.
 Without these three variables the dashboard stays off and the bot runs as before.
 
-Who gets in: anyone with Manage Server in a server the bot is in (checked live on every request),
-plus the bot owner (BOT_OWNER_ID) everywhere.
+Who gets in: the server owner, plus the bot owner (BOT_OWNER_ID) everywhere, plus anyone they delegate (checked live on every request).
+Delegates get View or Manage per section (see `dashaccess`).
 """
 import base64
 import hashlib
@@ -71,10 +71,21 @@ def setup(app, bot, ns):
         resp.set_cookie(name, val, max_age=age, httponly=True, secure=secure, samesite="Lax", path="/")
 
     def allowed(uid, guild):
-        if uid == ns["BOT_OWNER_ID"]:
-            return True
-        m = guild.get_member(uid)
-        return bool(m and m.guild_permissions.manage_guild)
+        return ns["dash_any"](guild, uid)  # server owner, bot owner, or someone they delegated
+
+    def lvl(uid, guild, scope):
+        return ns["dash_level"](guild, uid, scope)
+
+    def perm(scope, need=2):
+        """Section gate, checked live on every request (so revoking is instant). need: 1 = view, 2 = manage."""
+        def deco(fn):
+            async def inner(req, s, guild):
+                if lvl(s["uid"], guild, scope) < need:
+                    return web.json_response({"error": "No access to that section. Ask the server owner to delegate it."},
+                                             status=403)
+                return await fn(req, s, guild)
+            return inner
+        return deco
 
     def guarded(fn):
         async def inner(req):
@@ -139,7 +150,9 @@ def setup(app, bot, ns):
         return {"ping": round(lat * 1000) if lat == lat and lat != float("inf") else None,
                 "uptime": int(time.time() - START), "channels": len(guild.channels)}
 
-    def status(guild):
+    def status(guild, uid=None):
+        if uid is not None and not lvl(uid, guild, "antiraid"):  # no Anti-Raid access: health only
+            return {"health": health(guild)}
         g = ns["gcfg"](guild.id)
         lc = ns["get_log_channel"](guild)
         return {"enabled": g["enabled"], "locked": len(g["locked"]), "log_channel": str(lc.id) if lc else None,
@@ -183,7 +196,45 @@ def setup(app, bot, ns):
         return None
 
     def is_owner(uid, guild):
-        return uid == ns["BOT_OWNER_ID"] or uid == guild.owner_id
+        return ns["dash_root"](guild, uid)
+
+    def delegates(guild):
+        out = []
+        for u, sc in ns["gcfg"](guild.id)["dash_access"].items():
+            m = guild.get_member(int(u))
+            out.append({"id": u, "name": m.display_name if m else u, "present": bool(m and not m.bot), "scopes": sc})
+        return out
+
+    @guarded
+    async def access_cfg(req, s, guild):
+        if not is_owner(s["uid"], guild):  # delegates can never delegate further
+            return web.json_response({"error": "Only the server owner or bot owner can change dashboard access."}, status=403)
+        body = await req.json()
+        bad = lambda msg: web.json_response({"error": msg}, status=400)
+        uid = str(body.get("user_id", "")).strip()
+        if not uid.isdigit():
+            return bad("Enter a numeric user ID.")
+        store = ns["gcfg"](guild.id)["dash_access"]
+        who = f"**{s['name']}** via the dashboard"
+        scopes = {k: v for k, v in (body.get("scopes") or {}).items() if k in ns["DASH_SCOPES"] and v in ns["DASH_RANK"]}
+        if body.get("revoke") or not scopes:
+            if store.pop(uid, None) is not None:
+                ns["save_config"]()
+                await ns["threat"](guild, "🔑 Dashboard access revoked", f"User ID {uid} by {who}.", color=discord.Color.orange())
+        else:
+            m = guild.get_member(int(uid))
+            if not m or m.bot:
+                return bad("They must be a human member of this server.")
+            if is_owner(int(uid), guild):
+                return bad("They already have full access.")
+            if uid not in store and len(store) >= ns["DASH_MAX_DELEGATES"]:
+                return bad(f"Limit of {ns['DASH_MAX_DELEGATES']} delegates reached.")
+            store[uid] = scopes
+            ns["save_config"]()
+            await ns["threat"](guild, "🔑 Dashboard access granted",
+                               f"{m.mention} by {who}: " + ", ".join(f"{ns['DASH_SCOPES'][k]} ({v})" for k, v in scopes.items()),
+                               color=discord.Color.orange(), user=m)
+        return web.json_response({"delegates": delegates(guild)})
 
     @guarded
     async def me(req, s, _):
@@ -191,13 +242,15 @@ def setup(app, bot, ns):
         return web.json_response({"name": s["name"],
                                   "bot": {"name": bot.user.name, "avatar": str(bot.user.display_avatar.url)},
                                   "guilds": [{"id": str(g.id), "name": g.name, "icon": str(g.icon.url) if g.icon else None,
-                                              "role": "Owner" if is_owner(s["uid"], g) else "Manage Server"} for g in gs],
+                                              "role": "Owner" if is_owner(s["uid"], g) else "Delegate"} for g in gs],
                                   "changelog": [{"title": t, "items": i} for t, i in ns["CHANGELOG"]]})
 
     @guarded
     async def detail(req, s, guild):
         g = ns["gcfg"](guild.id)
-        d = status(guild)
+        uid = s["uid"]
+        L = lambda sc: lvl(uid, guild, sc)
+        d = status(guild, uid)
         d.update({
             "name": guild.name, "members": guild.member_count,
             "channels": [{"id": str(c.id), "name": c.name} for c in guild.text_channels],
@@ -219,8 +272,26 @@ def setup(app, bot, ns):
             "warns": sorted(({"id": u, "name": member_name(guild, int(u)), "count": len(w), "last": w[-1]["reason"]}
                              for u, w in g["warns"].items() if w), key=lambda x: -x["count"]),
         })
-        d["owner"] = is_owner(s["uid"], guild)
-        if d["owner"]:  # Nuke Guard: same owner-only rule as /antinuke
+        d["owner"] = is_owner(uid, guild)
+        # Redact everything the viewer wasn't delegated: the data never leaves the server.
+        hidden = {"config": {"prefix": "", "exempt_staff": False, "trusted": [], "categories": [], "safe": [],
+                             "structure": [], "limits": [], "limit_rows": []},
+                  "verify": {"verify": None, "roles": []},
+                  "members": {"blacklist": [], "warns": [], "warn_mute_at": 0},
+                  "quarantine": {"quarantined": []}}
+        for sc, empty in hidden.items():
+            if not L(sc):
+                d.update(empty)
+        if not (L("config") or L("verify")):
+            d["channels"] = []
+        d["counts"] = {"warned": d["counts"]["warned"] if L("members") else None,
+                       "blacklisted": d["counts"]["blacklisted"] if L("members") else None,
+                       "quarantined": d["counts"]["quarantined"] if L("quarantine") else None}
+        d["access"] = {sc: ("manage" if L(sc) == 2 else "view") for sc in ns["DASH_SCOPES"] if L(sc)}
+        d["root"] = d["owner"]
+        if d["root"]:
+            d["delegates"] = delegates(guild)
+        if L("antinuke"):
             cfgd = await ns["get_guild_settings"](guild.id)
             inc = (await ns["_load"](guild.id))["incidents"][-10:][::-1]
             d["nuke"] = {"enabled": cfgd["enabled"], "incidents": [{
@@ -234,15 +305,13 @@ def setup(app, bot, ns):
         return web.json_response(d)
 
     @guarded
+    @perm("antinuke", 1)
     async def scan(req, s, guild):
-        if not is_owner(s["uid"], guild):
-            return web.json_response({"error": "owner only"}, status=403)
         return web.json_response(await ns["scan_data"](guild))
 
     @guarded
+    @perm("antinuke")
     async def nuke(req, s, guild):
-        if not is_owner(s["uid"], guild):
-            return web.json_response({"error": "owner only"}, status=403)
         on = bool((await req.json()).get("value"))
         await ns["set_guild_enabled"](guild.id, on)
         await ns["threat"](guild, "🛡️ Nuke Guard " + ("enabled" if on else "disabled"),
@@ -252,9 +321,10 @@ def setup(app, bot, ns):
 
     @guarded
     async def state(req, s, guild):
-        return web.json_response(status(guild))
+        return web.json_response(status(guild, s["uid"]))
 
     @guarded
+    @perm("antiraid")
     async def set_enabled(req, s, guild):
         on = bool((await req.json()).get("value"))
         g = ns["gcfg"](guild.id)
@@ -269,6 +339,7 @@ def setup(app, bot, ns):
         return web.json_response(status(guild))
 
     @guarded
+    @perm("antiraid")
     async def set_lockdown(req, s, guild):
         on = bool((await req.json()).get("value"))
         if on:
@@ -282,6 +353,7 @@ def setup(app, bot, ns):
         return web.json_response(status(guild))
 
     @guarded
+    @perm("config")
     async def settings(req, s, guild):
         body = await req.json()
         g = ns["gcfg"](guild.id)
@@ -317,6 +389,7 @@ def setup(app, bot, ns):
         return out
 
     @guarded
+    @perm("config")
     async def safe_cfg(req, s, guild):
         body = await req.json()
         ids = ns["gcfg"](guild.id)["safe_channels"]
@@ -335,6 +408,7 @@ def setup(app, bot, ns):
         return web.json_response(safe_list(guild))
 
     @guarded
+    @perm("config")
     async def trusted(req, s, guild):
         body = await req.json()
         g = ns["gcfg"](guild.id)
@@ -350,6 +424,7 @@ def setup(app, bot, ns):
         return web.json_response([{"id": str(u), "name": member_name(guild, u)} for u in g["trusted"]])
 
     @guarded
+    @perm("config")
     async def limits(req, s, guild):
         body = await req.json()
         g = ns["gcfg"](guild.id)
@@ -374,6 +449,7 @@ def setup(app, bot, ns):
         return web.json_response(limit_rows(guild))
 
     @guarded
+    @perm("verify")
     async def verify_cfg(req, s, guild):
         body = await req.json()
         v = ns["gcfg"](guild.id)["verify"]
@@ -458,6 +534,7 @@ def setup(app, bot, ns):
         return web.json_response(verify_state(guild))
 
     @guarded
+    @perm("members", 1)
     async def members(req, s, guild):
         q = req.query.get("q", "").strip().lower()
         out = []
@@ -473,6 +550,8 @@ def setup(app, bot, ns):
     async def member_action(req, s, guild):
         body = await req.json()
         act, uid = str(body.get("action", "")), str(body.get("user_id", ""))
+        if lvl(s["uid"], guild, "quarantine" if act in ("quarantine", "unquarantine") else "members") < 2:
+            return web.json_response({"error": "No access to that action. Ask the server owner to delegate it."}, status=403)
         reason = (str(body.get("reason", "")).strip() or "No reason")[:300]
         g = ns["gcfg"](guild.id)
         who = f"**{s['name']}** via the dashboard"
@@ -576,6 +655,7 @@ def setup(app, bot, ns):
     r.add_get(r"/api/guild/{gid:\d+}/members", members)
     r.add_post(r"/api/guild/{gid:\d+}/verify", verify_cfg)
     r.add_post(r"/api/guild/{gid:\d+}/member", member_action)
+    r.add_post(r"/api/guild/{gid:\d+}/access", access_cfg)
     logging.info("Dashboard ready at %s/dashboard", BASE)
 
 
@@ -675,6 +755,7 @@ details{border-top:1px solid var(--line);padding:10px 0}details:first-of-type{bo
  .top{display:flex;align-items:center;gap:14px;position:sticky;top:0;z-index:10;padding:calc(12px + env(safe-area-inset-top,0px)) 18px 12px;background:rgba(3,6,13,.85);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--line);font-size:20px}
  .top button{border:0;background:transparent;padding:4px}
  main{padding:20px 18px calc(48px + env(safe-area-inset-bottom,0px))}.tiles{grid-template-columns:repeat(2,1fr)}.h1{margin-top:20px}}
+main.ro [data-act="mact"]{display:none}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body><div id="app"></div>
 <script>
@@ -693,7 +774,9 @@ out:'<path d="M9 4H5v16h4M16 8l4 4-4 4M20 12H9"/>',arrow:'<path d="M5 12h14M13 6
 const ic=n=>`<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
 const NAV=[['PROTECTION & RECOVERY',[['antiraid','Anti-Raid','siren'],['antinuke','Anti-Nuke','shield'],['watch','Risk Watchlist','alert'],['quarantine','Quarantine','lock'],['verify','Verification','shield'],['members','Members','users'],['warnings','Warnings','alert']]],
 ['OVERVIEW',[['summary','Summary','grid'],['feed','Threat Feed','pulse'],['updates','Updates','spark']]],
-['CONFIGURE',[['trusted','Trusted Members','users'],['safe','Channel Protection','shield'],['settings','Settings','cog'],['limits','Detection Limits','sliders']]]];
+['CONFIGURE',[['access','Dashboard Access','lock'],['trusted','Trusted Members','users'],['safe','Channel Protection','shield'],['settings','Settings','cog'],['limits','Detection Limits','sliders']]]];
+const PSC={antiraid:'antiraid',feed:'antiraid',antinuke:'antinuke',watch:'members',warnings:'members',members:'members',quarantine:'quarantine',verify:'verify',trusted:'config',safe:'config',settings:'config',limits:'config'};
+const can=pg=>pg==='access'?!!G.root:!PSC[pg]||!!G.access[PSC[pg]];
 const kind=t=>/🚨|🔒|🛡️|⚠️|🔴/.test(t)?'bad':/🟢|🔓|📋|✅/.test(t)?'ok':'';
 const fmtUp=s=>{const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+'d ':'')+h+'h '+m+'m'};
 const evHtml=e=>`<div class="ev ${kind(e.title)}"><time>${new Date(e.t*1000).toLocaleString()}</time><b>${esc(e.title)}</b><div class="mut">${esc(e.text)}</div></div>`;
@@ -720,7 +803,7 @@ function pickerView(){clearInterval(timer);history.replaceState(null,'','#');
  <label class="search">${ic('search')}<input id="pq" type="text" placeholder="Search servers…" value="${esc(pq)}" autocomplete="off"></label>
  <div class="count">${ic('cog')} Servers <span class="badge" id="cnt"></span></div><div class="cards" id="cards"></div></section></div>`;cardsHtml()}
 /* ---------- dashboard shell ---------- */
-function navHtml(){const t=term.toLowerCase();return NAV.map(([g,items])=>{const it=items.filter(i=>i[1].toLowerCase().includes(t));
+function navHtml(){const t=term.toLowerCase();return NAV.map(([g,items])=>{const it=items.filter(i=>can(i[0])&&i[1].toLowerCase().includes(t));
  return it.length?`<div class="grp">${g}</div>`+it.map(i=>`<button data-act="nav" data-page="${i[0]}" class="${i[0]===page?'on':''}">${ic(i[2])}${i[1]}</button>`).join(''):''}).join('')||'<p class="mut" style="padding:8px">No matches.</p>'}
 function shell(){const g=ME.guilds.find(x=>x.id===gid);
  app.innerHTML=`<div class="shell" id="shell"><div class="scrim" data-act="menu"></div><aside>
@@ -729,7 +812,7 @@ function shell(){const g=ME.guilds.find(x=>x.id===gid);
  <label class="ns">${ic('search')}<input id="ns" type="text" placeholder="Search settings, commands…" autocomplete="off"><kbd>/</kbd></label>
  <nav id="nav">${navHtml()}</nav><div class="me"><span>${esc(ME.name)}</span><a href="/dashboard/logout">Sign out</a></div></aside>
  <div class="body"><header class="top"><button data-act="menu" aria-label="Menu">${ic('menu')}</button><b>${esc(ME.bot.name)}</b></header><main id="main"></main></div></div>`}
-function pill(){const st=G.locked?['bad',`Lockdown active · ${G.locked} channel(s) locked`]:G.enabled?['ok','Anti-raid is armed and watching']:['warn','Anti-raid is switched off'];
+function pill(){if(!G.access.antiraid)return `<div class="pill"><span class="dot"></span>${G.root?'Full access':'Delegated access'}</div>`;const st=G.locked?['bad',`Lockdown active · ${G.locked} channel(s) locked`]:G.enabled?['ok','Anti-raid is armed and watching']:['warn','Anti-raid is switched off'];
  return `<div class="pill ${st[0]}"><span class="dot"></span>${st[1]}</div>`}
 function head(t,sub){return `<div class="eyebrow">COMMAND CENTER</div><h1 class="big">${esc(G.name)}</h1><p class="sub">Configure, protect, and grow your community.</p>${pill()}<hr><h2 class="h1" style="margin-top:0">${t}</h2><p class="sub">${sub}</p>`}
 const ownerOnly='<p class="mut">Only the server owner (or the bot owner) can see this section.</p>';
@@ -739,10 +822,10 @@ summary:()=>{const c=G.counts,h=G.health;return head('Overview','High-level metr
  `<p class="sub" style="margin:0 0 4px">Checked ${esc(G.checked)} · Gateway connected · ${G.members} members · ${h.channels} cached channels</p>
  <div class="card2"><h3>Current process health</h3>
  <div class="kv"><span>Gateway heartbeat</span><b>${h.ping===null?'—':h.ping+' ms'}</b></div><div class="kv"><span>Uptime</span><b>${fmtUp(h.uptime)}</b></div>
- <div class="kv"><span>Anti-raid</span><b>${G.enabled?'Armed':'Off'}</b></div>${G.nuke?`<div class="kv"><span>Nuke Guard</span><b>${G.nuke.enabled?'On':'Off'}</b></div>`:''}
- <div class="kv"><span>Locked channels</span><b>${G.locked}</b></div></div>
- <div class="tiles"><div><b>${G.members}</b>members</div><div><b>${c.warned}</b>warned</div><div><b>${c.quarantined}</b>quarantined</div><div><b>${c.blacklisted}</b>blacklisted</div></div>`,
- '<button data-act="reload">Refresh</button>')+panel('Recent activity','Latest threat-log entries.',evList(G.events,5))},
+ ${G.access.antiraid?`<div class="kv"><span>Anti-raid</span><b>${G.enabled?'Armed':'Off'}</b></div>`:''}${G.nuke?`<div class="kv"><span>Nuke Guard</span><b>${G.nuke.enabled?'On':'Off'}</b></div>`:''}
+ ${G.access.antiraid?`<div class="kv"><span>Locked channels</span><b>${G.locked}</b></div>`:''}</div>
+ <div class="tiles"><div><b>${G.members}</b>members</div><div><b>${c.warned??'—'}</b>warned</div><div><b>${c.quarantined??'—'}</b>quarantined</div><div><b>${c.blacklisted??'—'}</b>blacklisted</div></div>`,
+ '<button data-act="reload">Refresh</button>')+(G.access.antiraid?panel('Recent activity','Latest threat-log entries.',evList(G.events,5)):'')},
 antiraid:()=>head('Anti-Raid','Mass-join, spam, invite and mention protection.')+panel('Controls','',
  `<div class="ctl">${sw('Anti-raid',G.enabled,'toggle')}<button data-act="lock" class="${G.locked?'':'danger'}">${ic('lock')} ${G.locked?'Lift lockdown':'Lock server'}</button></div>`)+panel('Latest threats','',evList(G.events,8)),
 antinuke:()=>{if(!G.owner)return head('Anti-Nuke','Mass-deletion and permission-abuse protection.')+panel('Anti-Nuke','',ownerOnly);const n=G.nuke;
@@ -757,6 +840,11 @@ feed:()=>head('Threat Feed','Saved history: the latest 200 entries, kept across 
 updates:()=>head('Updates','Oldest to newest, same as /whatsnew.')+panel('What’s new','',ME.changelog.map((c,i)=>`<details ${i===ME.changelog.length-1?'open':''}><summary><b>Update ${i+1} — ${esc(c.title)}</b></summary><ul>${c.items.map(x=>`<li>${esc(x).replace(/`([^`]+)`/g,'<span class="mono">$1</span>')}</li>`).join('')}</ul></details>`).join('')),
 trusted:()=>head('Trusted Members','Skipped by auto-mod.')+panel('Trusted members','',`<div class="chips">${G.trusted.length?G.trusted.map(t=>`<span class="chip">${esc(t.name)} <span class="mono mut">${t.id}</span><button data-act="untrust" data-id="${t.id}" aria-label="Remove">✕</button></span>`).join(''):'<span class="mut">No one yet.</span>'}</div>
  <p style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px"><input type="text" id="tid" placeholder="User ID" inputmode="numeric"> <button data-act="trustadd">Add</button></p>`),
+access:()=>{const SC=[['antiraid','Anti-Raid & Threat Feed'],['antinuke','Anti-Nuke'],['quarantine','Quarantine'],['verify','Verification'],['members','Members, Warnings & Watchlist'],['config','Settings, Trusted, Channels & Limits']],
+ rows=cur=>SC.map(x=>`<label class="f">${x[1]}</label><select data-sc="${x[0]}"><option value="">No access</option><option value="view" ${cur[x[0]]==='view'?'selected':''}>View only</option><option value="manage" ${cur[x[0]]==='manage'?'selected':''}>Manage</option></select>`).join('');
+ return head('Dashboard Access','Only the server owner and bot owner open everything. Everyone else needs delegation, section by section.')+
+ panel('Delegates','Changes apply instantly and are logged to the threat log. Delegates can never delegate further.',G.delegates.length?G.delegates.map(d=>`<div class="card2" data-uid="${d.id}"><div class="row2"><div><b>${esc(d.name)}</b> <span class="mono mut">${d.id}</span>${d.present?'':' <span class="tag bad">not in server</span>'}</div><button class="danger" data-act="accrevoke">Revoke all</button></div>${rows(d.scopes)}<p><button class="pri" data-act="accsave">Save</button></p></div>`).join(''):'<p class="mut">No one is delegated yet. Only you and the bot owner can open the dashboard.</p>')+
+ panel('Delegate someone','They must be in this server. Start with View only and raise it later.',`<div class="card2" data-uid="new"><label class="f" for="accid">User ID</label><input type="text" id="accid" inputmode="numeric" placeholder="User ID">${rows({})}<p><button class="pri" data-act="accadd">Delegate</button></p></div>`)},
 safe:()=>{const S=new Set(G.safe.map(t=>t.id)),total=G.structure.reduce((n,g)=>n+g.channels.length,0),
  off=G.structure.reduce((n,g)=>n+g.channels.filter(c=>S.has(c.id)||(g.id&&S.has(g.id))).length,0),
  tog=(id,on,dis)=>`<button class="switch ${on?'on':''}" role="switch" aria-checked="${on}" ${dis?'disabled':''} data-act="safetog" data-id="${id}" data-on="${on?1:0}" aria-label="Auto-mod"><i></i></button>`,
@@ -794,12 +882,15 @@ function scanHtml(d){const row=i=>`<div class="ev ${i.perms.includes('administra
  const part=(t,a)=>`<h3 style="margin:14px 0 8px">${t} (${a.length})</h3>`+(a.length?a.map(row).join(''):'<p class="mut">None.</p>');
  return(d.everyone.length?`<p><span class="tag bad">@everyone has: ${esc(d.everyone.join(', ').replaceAll('_',' '))}</span></p>`:'')+part('Roles',d.roles)+part('Bots',d.bots)+part('Humans (not owner or whitelisted)',d.humans)}
 function sfilter(v){v=v.toLowerCase().trim();document.querySelectorAll('.sfgrp').forEach(g=>{let any=false;g.querySelectorAll('.sfrow').forEach(r=>{const m=!v||r.dataset.n.includes(v);r.style.display=m?'':'none';if(m)any=true});g.style.display=any||!v?'':'none'})}
-function show(){if(!PAGES[page])page='summary';$('#main').innerHTML=PAGES[page]();$('#nav').innerHTML=navHtml();history.replaceState(null,'','#'+gid+'/'+page);if(page==='members')runSearch()}
+function show(){if(!PAGES[page]||!can(page))page='summary';$('#main').innerHTML=PAGES[page]();
+ const lv=PSC[page]&&G.access[PSC[page]],m=$('#main');m.classList.toggle('ro',lv==='view');
+ if(lv==='view'){m.querySelectorAll('button,input,select').forEach(e=>{if(!(e.dataset.act==='reload'||e.id==='mq'||e.id==='sq'))e.disabled=true});m.insertAdjacentHTML('afterbegin','<div class="pill warn"><span class="dot"></span>View-only access. Ask the server owner for Manage to change things.</div>')}
+ $('#nav').innerHTML=navHtml();history.replaceState(null,'','#'+gid+'/'+page);if(page==='members')runSearch()}
 async function openGuild(id,pg){gid=id;if(pg&&PAGES[pg])page=pg;scanCache='';G=await api('/api/guild/'+gid);G.checked=new Date().toLocaleString();shell();show();window.scrollTo(0,0);
  clearInterval(timer);timer=setInterval(async()=>{if(document.hidden)return;try{Object.assign(G,await api(`/api/guild/${gid}/state`));G.checked=new Date().toLocaleString();
   if(['summary','antiraid','feed','quarantine'].includes(page)&&!/INPUT|SELECT/.test(document.activeElement.tagName))show()}catch(e){if(e.login)loginView()}},10000)}
 async function init(){try{ME=await api('/api/me')}catch(e){return loginView()}
- if(!ME.guilds.length){app.innerHTML='<div class="panel login"><h2>No servers yet</h2><p class="sub">You need Manage Server in a server the bot has joined.</p><a href="/dashboard/logout">Sign out</a></div>';return}
+ if(!ME.guilds.length){app.innerHTML='<div class="panel login"><h2>No access yet</h2><p class="sub">Dashboard access is delegated. Ask the server owner to run the dashaccess command for you.</p><a href="/dashboard/logout">Sign out</a></div>';return}
  const [h,pg]=location.hash.slice(1).split('/');const g=ME.guilds.find(x=>x.id===h)||(ME.guilds.length===1&&ME.guilds[0]);
  g?await openGuild(g.id,pg):pickerView()}
 document.addEventListener('input',e=>{if(e.target.id==='pq'){pq=e.target.value;cardsHtml()}if(e.target.id==='mq'){mq=e.target.value;clearTimeout(mt);mt=setTimeout(runSearch,300)}if(e.target.id==='ns'){term=e.target.value;$('#nav').innerHTML=navHtml()}});
@@ -832,6 +923,10 @@ app.onclick=async e=>{const b=e.target.closest('[data-act]');if(!b)return;const 
   if(a==='savelim'){const body={};document.querySelectorAll('.lim').forEach(i=>body[i.dataset.key]=i.value);G.limit_rows=await api(p+'/limits',body);$('#saved').textContent='Saved'}
   if(a==='resetlim'){if(!confirm('Reset every limit to the bot default?'))return;G.limit_rows=await api(p+'/limits',{reset:true});show()}
   if(a==='trustadd'){G.trusted=await api(p+'/trusted',{add:$('#tid').value});show()}
+  if(a==='accsave'||a==='accadd'||a==='accrevoke'){const box=b.closest('[data-uid]'),uid=a==='accadd'?$('#accid').value.trim():box.dataset.uid;
+   if(a==='accrevoke'&&!confirm('Remove all dashboard access for this person?'))return;
+   const scopes={};box.querySelectorAll('select[data-sc]').forEach(x=>{if(x.value)scopes[x.dataset.sc]=x.value});
+   try{const r=await api(p+'/access',a==='accrevoke'?{user_id:uid,revoke:true}:{user_id:uid,scopes});G.delegates=r.delegates;show()}catch(err){alert(err.message)}}
   if(a==='safetog'){const y=scrollY,q=$('#sq')?$('#sq').value:'';G.safe=await api(p+'/safe',b.dataset.on==='1'?{add:b.dataset.id}:{remove:b.dataset.id});show();if(q){$('#sq').value=q;sfilter(q)}scrollTo(0,y)}
   if(a==='safeclear'){if(!confirm('Turn auto-mod on in every channel again?'))return;G.safe=await api(p+'/safe',{clear:true});show()}
   if(a==='untrust'){G.trusted=await api(p+'/trusted',{remove:b.dataset.id});show()}

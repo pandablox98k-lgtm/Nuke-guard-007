@@ -169,6 +169,53 @@ async def _sci_send(self, content=None, **kw):
 commands.Context.send = _sci_send
 
 
+# ---------------- dashboard delegation ----------------
+# Only the server owner and the bot owner open the dashboard by default. Everyone else needs a grant from one of
+# them, section by section, as "view" (read only) or "manage". Checked live on every request, so revoking is instant.
+DASH_SCOPES = {
+    "antiraid": "Anti-Raid & Threat Feed",
+    "antinuke": "Anti-Nuke",
+    "quarantine": "Quarantine",
+    "verify": "Verification",
+    "members": "Members, Warnings & Watchlist",
+    "config": "Settings, Trusted, Channels & Limits",
+}
+DASH_RANK = {"view": 1, "manage": 2}
+DASH_MAX_DELEGATES = 25
+
+
+def dash_root(guild: discord.Guild, uid: int) -> bool:
+    return bool(uid) and (uid == BOT_OWNER_ID or uid == guild.owner_id)
+
+
+def dash_level(guild: discord.Guild, uid: int, scope: str) -> int:
+    """0 = none, 1 = view, 2 = manage."""
+    if dash_root(guild, uid):
+        return 2
+    m = guild.get_member(uid)
+    if not m or m.bot:  # grants only count for humans still in the server
+        return 0
+    return DASH_RANK.get(gcfg(guild.id)["dash_access"].get(str(uid), {}).get(scope), 0)
+
+
+class SecurityOnly(commands.CheckFailure):
+    """Raised when someone who isn't the server owner / bot owner runs a security command."""
+
+
+def security_only():
+    """Anti-raid, anti-nuke and auto-mod are for the server owner and the bot owner only.
+    Admins (even with Administrator) keep the utility and moderation commands."""
+    async def pred(ctx):
+        if ctx.guild and dash_root(ctx.guild, ctx.author.id):
+            return True
+        raise SecurityOnly("owner only")
+    return commands.check(pred)
+
+
+def dash_any(guild: discord.Guild, uid: int) -> bool:
+    return dash_root(guild, uid) or any(dash_level(guild, uid, sc) for sc in DASH_SCOPES)
+
+
 def _get_prefix(bot_, message):
     return commands.when_mentioned_or(get_guild_prefix(message.guild))(bot_, message)
 
@@ -481,6 +528,7 @@ def gcfg(guild_id: int) -> dict:
     g.setdefault("blacklist", {})    # user_id -> {name, display, avatar, reason, by, ts, alt_of}
     g.setdefault("prefix", None)     # custom prefix (None = default)
     g.setdefault("exempt_staff", False)  # True = mods with Manage Messages are exempt from auto-mod
+    g.setdefault("dash_access", {})    # user_id -> {scope: "view"|"manage"}  (dashboard delegation)
     g.setdefault("safe_channels", [])  # channel/category ids where flood + duplicate spam checks are skipped
     g.setdefault("limits", {})       # per-server overrides of the auto-mod limits below
     g.setdefault("history", [])      # newest-first threat-log entries, kept across restarts
@@ -913,7 +961,7 @@ async def on_member_join(member: discord.Member):
 # ---------------- /antiraid (works as slash command AND with the ₹ prefix) ----------------
 @bot.hybrid_group(name="antiraid", fallback="status", description="Anti-raid protection controls")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def antiraid(ctx):
     g = gcfg(ctx.guild.id)
     state = "🟢 ENABLED" if g["enabled"] else "🔴 DISABLED"
@@ -926,7 +974,7 @@ async def antiraid(ctx):
 
 @antiraid.command(name="enable", description="Turn anti-raid protection ON")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def antiraid_enable(ctx):
     gcfg(ctx.guild.id)["enabled"] = True
     save_config()
@@ -936,7 +984,7 @@ async def antiraid_enable(ctx):
 
 @antiraid.command(name="disable", description="Turn anti-raid protection OFF (also lifts any lockdown)")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def antiraid_disable(ctx):
     await ctx.defer()
     gcfg(ctx.guild.id)["enabled"] = False
@@ -949,7 +997,7 @@ async def antiraid_disable(ctx):
 
 @antiraid.command(name="lockdown", description="Manually lock all channels @everyone can talk in")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def antiraid_lockdown(ctx):
     await ctx.defer()
     count = await lockdown_guild(ctx.guild, f"Manual lockdown by {ctx.author}")
@@ -960,7 +1008,7 @@ async def antiraid_lockdown(ctx):
 
 @antiraid.command(name="unlock", description="Lift the lockdown and restore channel permissions")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def antiraid_unlock(ctx):
     await ctx.defer()
     if not gcfg(ctx.guild.id)["locked"]:
@@ -1004,7 +1052,7 @@ def is_bot_owner(user) -> bool:
 
 # ---------------- manual moderation commands ----------------
 @bot.command(help="Set the threat-log channel.  ₹setlog #channel")
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def setlog(ctx, channel: discord.TextChannel):
     gcfg(ctx.guild.id)["log_channel"] = channel.id
     save_config()
@@ -1098,7 +1146,7 @@ async def unlock(ctx):
 
 
 @bot.command(help="Exempt a member from auto-mod.  ₹trust @user")
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def trust(ctx, member: discord.Member):
     t = gcfg(ctx.guild.id)["trusted"]
     if member.id not in t:
@@ -1108,7 +1156,7 @@ async def trust(ctx, member: discord.Member):
 
 
 @bot.command(help="Remove auto-mod exemption.  ₹untrust @user")
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def untrust(ctx, member: discord.Member):
     t = gcfg(ctx.guild.id)["trusted"]
     if member.id in t:
@@ -2489,8 +2537,12 @@ def help_pages(p: str):
         ("👑", "Owner", [
             ("/set data centre", "bot owner: make this server the data centre"),
             ("gblacklist [add|remove] @user|id", "bot owner: global ban on sight"),
+            ("dashaccess [grant|revoke] @user section:level", "server/bot owner: delegate dashboard sections"),
         ]),
     ]
+
+
+SECURE_MODULES = {"Anti-Raid", "Auto-Mod", "Security Anti-Nuke"}
 
 
 def _help_line(p: str, usage: str, desc: str) -> str:
@@ -2516,9 +2568,10 @@ def help_embed(idx: int, p: str) -> discord.Embed:
         )
         e.add_field(name="◈ MODULE 00 // CORE", value="\n".join(_help_line(p, u, d) for u, d in rows), inline=False)
     else:
+        lock = "🔐 **Server owner & bot owner only**\n" if title in SECURE_MODULES else ""
         e = discord.Embed(
             title=f"◈ MODULE {idx:02d} // {title.upper()}",
-            description="\n".join(_help_line(p, u, d) for u, d in rows),
+            description=lock + "\n".join(_help_line(p, u, d) for u, d in rows),
             color=SCI_CYAN,
         )
     e.set_footer(text=f"{name} // MODULE {idx:02d}/{len(pages) - 1:02d} · {len(rows)} COMMANDS")
@@ -2535,7 +2588,7 @@ class HelpView(discord.ui.View):
         pages = help_pages(prefix)
         self.select = discord.ui.Select(
             placeholder="⟡ SELECT MODULE…",
-            options=[discord.SelectOption(label=t, value=str(i), emoji=e, description=f"{len(r)} commands")
+            options=[discord.SelectOption(label=t, value=str(i), emoji=e, description=("🔐 owners only · " if t in SECURE_MODULES else "") + f"{len(r)} commands")
                      for i, (e, t, r) in enumerate(pages)],
             row=0,
         )
@@ -2694,6 +2747,16 @@ CHANGELOG = [
         "Command replies are now sci-fi embeds, colour-coded for success, error and warning.",
         "The help centre is a Command Matrix with numbered modules and a new Auto-Mod module.",
     ]),
+    ("Delegated dashboard access", [
+        "The dashboard now opens only for the server owner and the bot owner. Everyone else needs delegation.",
+        "Delegate per section, as View only or Manage: Anti-Raid, Anti-Nuke, Quarantine, Verification, Members, Settings.",
+        "`dashaccess grant @user antiraid:view quarantine:manage` or the Dashboard Access page (owners only).",
+        "Access is re-checked on every request, so revoking is instant, and every change is logged.",
+    ]),
+    ("Owner-only security", [
+        "Anti-raid, anti-nuke and auto-mod commands (including `trust`, `setlog` and `history`) are for the server owner and bot owner only.",
+        "Server admins keep the utility and moderation commands. Whitelist managers appointed by an owner still work.",
+    ]),
 ]
 
 
@@ -2753,17 +2816,81 @@ async def whatsnew(ctx):
 
 @bot.hybrid_command(name="dashboard", aliases=["panel"], description="Get the link to the web dashboard")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
 async def dashboard_cmd(ctx):
-    """Link to the web dashboard (needs Manage Server).  ₹dashboard"""
+    """Link to the web dashboard (server owner, bot owner or delegates).  ₹dashboard"""
+    if not dash_any(ctx.guild, ctx.author.id):
+        return await ctx.send("❌ Dashboard access is delegated. Ask the **server owner** to run "
+                              f"`{px(ctx)}dashaccess grant @you <section>`.", ephemeral=True)
     if not (dashboard.BASE and dashboard.SECRET and dashboard.CLIENT_SECRET):
         return await ctx.send("❌ The dashboard isn't set up yet. Add `DASHBOARD_URL`, `DASHBOARD_SECRET` and "
                               "`DISCORD_CLIENT_SECRET` to the host's environment variables.", ephemeral=True)
     url = f"{dashboard.BASE}/dashboard#{ctx.guild.id}"
     view = discord.ui.View()
     view.add_item(discord.ui.Button(label="Open dashboard", url=url, emoji="🖥️"))
-    await ctx.send(f"🖥️ **Dashboard:** {url}\nSign in with Discord. You'll only see servers where you have Manage Server.",
+    await ctx.send(f"🖥️ **Dashboard:** {url}\nSign in with Discord. You'll only see the sections that were delegated to you.",
                    view=view, ephemeral=True)
+
+
+def _dash_fmt(scopes: dict) -> str:
+    return ", ".join(f"{DASH_SCOPES[k]} ({v})" for k, v in scopes.items() if k in DASH_SCOPES) or "nothing"
+
+
+@bot.group(name="dashaccess", invoke_without_command=True,
+           help="Delegate dashboard sections (server/bot owner only).  ₹dashaccess grant @user antiraid:view quarantine:manage")
+@commands.guild_only()
+async def dashaccess_cmd(ctx):
+    if not dash_root(ctx.guild, ctx.author.id):
+        return await ctx.send("❌ Only the **server owner** or the **bot owner** can manage dashboard access.")
+    store = gcfg(ctx.guild.id)["dash_access"]
+    lines = [f"<@{u}> — {_dash_fmt(sc)}" for u, sc in store.items()] or ["No one is delegated yet."]
+    await ctx.send("🔑 **Dashboard access**\n" + "\n".join(lines) +
+                   f"\n\nSections: `{'`, `'.join(DASH_SCOPES)}` · levels: `view` (read only) or `manage`.\n"
+                   f"`{px(ctx)}dashaccess grant @user antiraid:view quarantine:manage` · `{px(ctx)}dashaccess revoke @user`",
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
+@dashaccess_cmd.command(name="grant", help="Give someone dashboard sections.  ₹dashaccess grant @user antiraid:view antinuke:manage")
+@commands.guild_only()
+async def dashaccess_grant(ctx, member: discord.Member, *scopes: str):
+    if not dash_root(ctx.guild, ctx.author.id):
+        return await ctx.send("❌ Only the **server owner** or the **bot owner** can manage dashboard access.")
+    if member.bot:
+        return await ctx.send("❌ Bots can't have dashboard access.")
+    if dash_root(ctx.guild, member.id):
+        return await ctx.send("❌ They already have full access.")
+    new = {}
+    for tok in scopes:
+        name, _, lvl = tok.lower().partition(":")
+        lvl = lvl or "view"
+        if lvl not in DASH_RANK or (name != "all" and name not in DASH_SCOPES):
+            return await ctx.send(f"❌ `{tok[:40]}` isn't valid. Use `section:view` or `section:manage` with: "
+                                  f"`{'`, `'.join(DASH_SCOPES)}`, `all`.")
+        for k in (DASH_SCOPES if name == "all" else [name]):
+            new[k] = lvl
+    if not new:
+        return await ctx.send(f"❌ Name at least one section, e.g. `{px(ctx)}dashaccess grant {member.mention} antiraid:view`.")
+    store = gcfg(ctx.guild.id)["dash_access"]
+    if str(member.id) not in store and len(store) >= DASH_MAX_DELEGATES:
+        return await ctx.send(f"❌ Limit of {DASH_MAX_DELEGATES} delegates reached.")
+    store.setdefault(str(member.id), {}).update(new)
+    save_config()
+    await ctx.send(f"✅ {member.mention} can now use the dashboard: {_dash_fmt(store[str(member.id)])}.",
+                   allowed_mentions=discord.AllowedMentions.none())
+    await threat(ctx.guild, "🔑 Dashboard access granted", f"{member.mention} by {ctx.author.mention}: {_dash_fmt(new)}.",
+                 color=discord.Color.orange(), user=member)
+
+
+@dashaccess_cmd.command(name="revoke", help="Remove all of someone's dashboard access.  ₹dashaccess revoke @user")
+@commands.guild_only()
+async def dashaccess_revoke(ctx, member: discord.Member):
+    if not dash_root(ctx.guild, ctx.author.id):
+        return await ctx.send("❌ Only the **server owner** or the **bot owner** can manage dashboard access.")
+    if gcfg(ctx.guild.id)["dash_access"].pop(str(member.id), None) is None:
+        return await ctx.send("They don't have delegated access.")
+    save_config()
+    await ctx.send(f"✅ {member.mention} no longer has dashboard access.", allowed_mentions=discord.AllowedMentions.none())
+    await threat(ctx.guild, "🔑 Dashboard access revoked", f"{member.mention} by {ctx.author.mention}.",
+                 color=discord.Color.orange(), user=member)
 
 
 # ---------------- snipe (deleted / edited messages, memory only) ----------------
@@ -3426,7 +3553,7 @@ async def verify_disable(ctx):
 # ---------------- auto-mod settings ----------------
 @bot.group(name="automod", invoke_without_command=True, help="Show auto-mod limits.  ₹automod")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def automod_cmd(ctx):
     gid = ctx.guild.id
     g = gcfg(gid)
@@ -3446,7 +3573,7 @@ async def automod_cmd(ctx):
 
 @automod_cmd.group(name="safe", invoke_without_command=True,
                    help="Spam safe-haven channels (bot commands, gambling...).  ₹automod safe add|remove #channel")
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def automod_safe(ctx):
     ids = gcfg(ctx.guild.id)["safe_channels"]
     items = [c.mention if isinstance(c, discord.TextChannel) else f"**{c.name}** (category)"
@@ -3458,7 +3585,7 @@ async def automod_safe(ctx):
 
 
 @automod_safe.command(name="add", help="Make a channel or category a spam safe haven.  ₹automod safe add #channel")
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def automod_safe_add(ctx, channel: discord.abc.GuildChannel):
     if not isinstance(channel, (discord.TextChannel, discord.CategoryChannel, discord.ForumChannel)):
         return await ctx.send("❌ Pick a text channel or a category.")
@@ -3473,7 +3600,7 @@ async def automod_safe_add(ctx, channel: discord.abc.GuildChannel):
 
 
 @automod_safe.command(name="remove", help="Stop treating a channel as a safe haven.  ₹automod safe remove #channel")
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def automod_safe_remove(ctx, channel: discord.abc.GuildChannel):
     ids = gcfg(ctx.guild.id)["safe_channels"]
     if channel.id not in ids:
@@ -3484,7 +3611,7 @@ async def automod_safe_remove(ctx, channel: discord.abc.GuildChannel):
 
 
 @automod_cmd.command(name="exemptstaff", help="Exempt mods (Manage Messages) from auto-mod.  ₹automod exemptstaff on|off")
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def automod_exemptstaff(ctx, mode: str):
     if mode.lower() not in ("on", "off"):
         return await ctx.send(f"❌ Use `{px(ctx)}automod exemptstaff on` or `off`.")
@@ -3494,7 +3621,7 @@ async def automod_exemptstaff(ctx, mode: str):
 
 
 @automod_cmd.command(name="set", help="Change a limit for this server.  ₹automod set flood_limit 8")
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def automod_set(ctx, key: str, value: int):
     k = key.upper()
     if k not in LIMIT_META:
@@ -3508,7 +3635,7 @@ async def automod_set(ctx, key: str, value: int):
 
 
 @automod_cmd.command(name="reset", help="Reset one limit (or all) to the default.  ₹automod reset [limit]")
-@commands.has_permissions(manage_guild=True)
+@security_only()
 async def automod_reset(ctx, key: str = "all"):
     limits = gcfg(ctx.guild.id)["limits"]
     if key.lower() == "all":
@@ -3523,7 +3650,7 @@ async def automod_reset(ctx, key: str = "all"):
 
 @bot.command(name="history", aliases=["threats"], help="Recent threat-log entries.  ₹history [count]")
 @commands.guild_only()
-@commands.has_permissions(manage_messages=True)
+@security_only()
 async def history_cmd(ctx, count: int = 10):
     items = gcfg(ctx.guild.id)["history"][:max(1, min(count, 25))]
     if not items:
@@ -3951,6 +4078,9 @@ async def set_data_centre_prefix(ctx):
 async def on_command_error(ctx, error):
     if isinstance(error, commands.CommandNotFound):
         return
+    if isinstance(error, SecurityOnly):
+        return await ctx.send("❌ 🔐 Anti-raid, anti-nuke and auto-mod are for the **server owner** and the **bot owner** only. "
+                              "Admins keep the utility and moderation commands.")
     if isinstance(error, commands.MissingPermissions):
         return await ctx.send("❌ You don't have permission for that.")
     if isinstance(error, commands.CheckFailure):
