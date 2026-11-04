@@ -717,7 +717,7 @@ def can_act(ctx: commands.Context, target: discord.Member) -> str | None:
         return "You can't do that to the server owner."
     if target == ctx.author:
         return "You can't do that to yourself."
-    if ctx.author != ctx.guild.owner and target.top_role >= ctx.author.top_role:
+    if ctx.author != ctx.guild.owner and not is_bot_owner(ctx.author) and target.top_role >= ctx.author.top_role:
         return "That member's top role is equal to or higher than yours."
     if target.top_role >= ctx.guild.me.top_role:
         return "That member's top role is equal to or higher than mine."
@@ -1050,6 +1050,17 @@ def is_bot_owner(user) -> bool:
     return bool(BOT_OWNER_ID) and user.id == BOT_OWNER_ID
 
 
+def owner_perms(**perms):
+    """Like commands.has_permissions, but the bot owner always passes (no Discord permissions needed)."""
+    base = commands.has_permissions(**perms)
+
+    async def pred(ctx):
+        if is_bot_owner(ctx.author):
+            return True
+        return await base.predicate(ctx)
+    return commands.check(pred)
+
+
 # ---------------- manual moderation commands ----------------
 @bot.command(help="Set the threat-log channel.  ₹setlog #channel")
 @security_only()
@@ -1061,7 +1072,7 @@ async def setlog(ctx, channel: discord.TextChannel):
 
 
 @bot.command(aliases=["m"], help="Mute a member.  ₹m @user [for] 10s [reason]  (s/m/h/d, default minutes)")
-@commands.has_permissions(moderate_members=True)
+@owner_perms(moderate_members=True)
 async def mute(ctx, member: discord.Member, *, args: str = ""):
     if (err := can_act(ctx, member)):
         return await ctx.send(f"❌ {err}")
@@ -1078,7 +1089,7 @@ async def mute(ctx, member: discord.Member, *, args: str = ""):
 
 
 @bot.command(aliases=["um"], help="Unmute a member.  ₹um @user")
-@commands.has_permissions(moderate_members=True)
+@owner_perms(moderate_members=True)
 async def unmute(ctx, member: discord.Member):
     await member.timeout(None, reason=f"Unmuted by {ctx.author}")
     await ctx.send(f"🔊 Unmuted {member.mention}.")
@@ -1087,7 +1098,7 @@ async def unmute(ctx, member: discord.Member):
 
 
 @bot.command(help="Kick a member.  ₹kick @user [reason]")
-@commands.has_permissions(kick_members=True)
+@owner_perms(kick_members=True)
 async def kick(ctx, member: discord.Member, *, reason: str = "No reason"):
     if (err := can_act(ctx, member)):
         return await ctx.send(f"❌ {err}")
@@ -1098,7 +1109,7 @@ async def kick(ctx, member: discord.Member, *, reason: str = "No reason"):
 
 
 @bot.command(help="Ban a member.  ₹ban @user [reason]")
-@commands.has_permissions(ban_members=True)
+@owner_perms(ban_members=True)
 async def ban(ctx, member: discord.Member, *, reason: str = "No reason"):
     if (err := can_act(ctx, member)):
         return await ctx.send(f"❌ {err}")
@@ -1109,7 +1120,7 @@ async def ban(ctx, member: discord.Member, *, reason: str = "No reason"):
 
 
 @bot.command(help="Unban by user ID.  ₹unban 1234567890")
-@commands.has_permissions(ban_members=True)
+@owner_perms(ban_members=True)
 async def unban(ctx, user_id: int):
     await ctx.guild.unban(discord.Object(id=user_id), reason=f"Unbanned by {ctx.author}")
     await ctx.send(f"✅ Unbanned `{user_id}`.")
@@ -1118,7 +1129,7 @@ async def unban(ctx, user_id: int):
 
 
 @bot.command(aliases=["p"], help="Delete the last N messages.  ₹p 10")
-@commands.has_permissions(manage_messages=True)
+@owner_perms(manage_messages=True)
 async def purge(ctx, amount: int):
     amount = max(1, min(amount, 200))
     deleted = await ctx.channel.purge(limit=amount + 1)
@@ -1128,7 +1139,7 @@ async def purge(ctx, amount: int):
 
 
 @bot.command(help="Lock this channel for @everyone.  ₹lock")
-@commands.has_permissions(manage_channels=True)
+@owner_perms(manage_channels=True)
 async def lock(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=False)
     await ctx.send("🔒 Channel locked.")
@@ -1137,7 +1148,7 @@ async def lock(ctx):
 
 
 @bot.command(help="Unlock this channel.  ₹unlock")
-@commands.has_permissions(manage_channels=True)
+@owner_perms(manage_channels=True)
 async def unlock(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=None)
     await ctx.send("🔓 Channel unlocked.")
@@ -1169,7 +1180,7 @@ async def untrust(ctx, member: discord.Member):
 def role_error(ctx, role: discord.Role, bypass_author: bool = False) -> str | None:
     if role.is_default() or role.managed:
         return "That role can't be managed manually."
-    if not bypass_author and ctx.author != ctx.guild.owner and role >= ctx.author.top_role:
+    if not (bypass_author or is_bot_owner(ctx.author)) and ctx.author != ctx.guild.owner and role >= ctx.author.top_role:
         return "That role is equal to or higher than your top role."
     if role >= ctx.guild.me.top_role:
         return "That role is equal to or higher than my top role."
@@ -1177,13 +1188,13 @@ def role_error(ctx, role: discord.Role, bypass_author: bool = False) -> str | No
 
 
 @bot.group(invoke_without_command=True, help="Give/remove roles.  ₹role add|remove @user @role")
-@commands.has_permissions(manage_roles=True)
+@owner_perms(manage_roles=True)
 async def role(ctx):
     await ctx.send(f"Usage: `{px(ctx)}role add @user @role` or `{px(ctx)}role remove @user @role`")
 
 
 @role.command(name="add")
-@commands.has_permissions(manage_roles=True)
+@owner_perms(manage_roles=True)
 async def role_add(ctx, member: discord.Member, role: discord.Role):
     if (err := role_error(ctx, role)):
         return await ctx.send(f"❌ {err}")
@@ -1194,7 +1205,7 @@ async def role_add(ctx, member: discord.Member, role: discord.Role):
 
 
 @role.command(name="remove")
-@commands.has_permissions(manage_roles=True)
+@owner_perms(manage_roles=True)
 async def role_remove(ctx, member: discord.Member, role: discord.Role):
     if (err := role_error(ctx, role)):
         return await ctx.send(f"❌ {err}")
@@ -1222,7 +1233,7 @@ async def apply_role_move(ctx, role: discord.Role, new_pos: int, desc: str):
 
 
 @bot.command(help="Move a role to a position.  ₹moverole @role <position>  (1 = lowest)")
-@commands.has_permissions(manage_roles=True)
+@owner_perms(manage_roles=True)
 async def moverole(ctx, role: discord.Role, position: int):
     if (err := role_error(ctx, role, bypass_author=is_bot_owner(ctx.author))):
         return await ctx.send(f"❌ {err}")
@@ -1230,7 +1241,7 @@ async def moverole(ctx, role: discord.Role, position: int):
 
 
 @bot.command(help="Move a role above/below another.  ₹move @ceo above @owner")
-@commands.has_permissions(manage_roles=True)
+@owner_perms(manage_roles=True)
 async def move(ctx, role: discord.Role, direction: str, target: discord.Role):
     d = direction.lower()
     if d in ("above", "over", "up"):
@@ -1308,7 +1319,7 @@ async def on_guild_channel_create(channel):
 
 
 @bot.command(help="Strip roles and isolate a member.  ₹quarantine @user [reason]")
-@commands.has_permissions(moderate_members=True, manage_roles=True)
+@owner_perms(moderate_members=True, manage_roles=True)
 async def quarantine(ctx, member: discord.Member, *, reason: str = "No reason"):
     if (err := can_act(ctx, member)):
         return await ctx.send(f"❌ {err}")
@@ -1337,7 +1348,7 @@ async def quarantine(ctx, member: discord.Member, *, reason: str = "No reason"):
 
 
 @bot.command(help="Release a quarantined member and restore roles.  ₹unquarantine @user")
-@commands.has_permissions(moderate_members=True, manage_roles=True)
+@owner_perms(moderate_members=True, manage_roles=True)
 async def unquarantine(ctx, member: discord.Member):
     g = gcfg(ctx.guild.id)
     saved = g["quarantined"].get(str(member.id))
@@ -1362,7 +1373,7 @@ async def unquarantine(ctx, member: discord.Member):
 
 
 @bot.command(name="quarantined", help="List quarantined members.  ₹quarantined")
-@commands.has_permissions(moderate_members=True)
+@owner_perms(moderate_members=True)
 async def quarantined_list(ctx):
     q = gcfg(ctx.guild.id)["quarantined"]
     if not q:
@@ -1372,7 +1383,7 @@ async def quarantined_list(ctx):
 
 
 @bot.command(help="Channel quarantined members can still use to appeal.  ₹setappeal #channel")
-@commands.has_permissions(manage_guild=True)
+@owner_perms(manage_guild=True)
 async def setappeal(ctx, channel: discord.TextChannel):
     g = gcfg(ctx.guild.id)
     g["appeal_channel"] = channel.id
@@ -1440,7 +1451,7 @@ bot.tree.add_command(quarantine_group)
 
 # ---------------- warnings ----------------
 @bot.command(help="Warn a member.  ₹warn @user [reason]")
-@commands.has_permissions(moderate_members=True)
+@owner_perms(moderate_members=True)
 async def warn(ctx, member: discord.Member, *, reason: str = "No reason"):
     if (err := can_act(ctx, member)):
         return await ctx.send(f"❌ {err}")
@@ -1463,7 +1474,7 @@ async def warn(ctx, member: discord.Member, *, reason: str = "No reason"):
 
 
 @bot.command(help="Show a member's warnings.  ₹warnings @user")
-@commands.has_permissions(moderate_members=True)
+@owner_perms(moderate_members=True)
 async def warnings(ctx, member: discord.Member):
     w = gcfg(ctx.guild.id)["warns"].get(str(member.id), [])
     if not w:
@@ -1475,7 +1486,7 @@ async def warnings(ctx, member: discord.Member):
 
 
 @bot.command(help="Delete one warning.  ₹delwarn @user <number>")
-@commands.has_permissions(moderate_members=True)
+@owner_perms(moderate_members=True)
 async def delwarn(ctx, member: discord.Member, number: int):
     w = gcfg(ctx.guild.id)["warns"].get(str(member.id), [])
     if not 1 <= number <= len(w):
@@ -1486,7 +1497,7 @@ async def delwarn(ctx, member: discord.Member, number: int):
 
 
 @bot.command(help="Clear all of a member's warnings.  ₹clearwarns @user")
-@commands.has_permissions(moderate_members=True)
+@owner_perms(moderate_members=True)
 async def clearwarns(ctx, member: discord.Member):
     gcfg(ctx.guild.id)["warns"].pop(str(member.id), None)
     save_config()
@@ -1495,7 +1506,7 @@ async def clearwarns(ctx, member: discord.Member):
 
 # ---------------- more moderation ----------------
 @bot.command(help="Ban then immediately unban to wipe messages.  ₹softban @user [reason]")
-@commands.has_permissions(ban_members=True)
+@owner_perms(ban_members=True)
 async def softban(ctx, member: discord.Member, *, reason: str = "No reason"):
     if (err := can_act(ctx, member)):
         return await ctx.send(f"❌ {err}")
@@ -1507,7 +1518,7 @@ async def softban(ctx, member: discord.Member, *, reason: str = "No reason"):
 
 
 @bot.command(aliases=["ssm", "sm"], help="Set/see channel slowmode.  ₹ssm 3  (seconds, or 5s/2m; ₹ssm off)")
-@commands.has_permissions(manage_channels=True)
+@owner_perms(manage_channels=True)
 async def slowmode(ctx, *, value: str = ""):
     if not value.strip():
         cur = ctx.channel.slowmode_delay
@@ -1828,6 +1839,8 @@ async def get_latest_snapshot(guild_id: int) -> Optional[dict]:
 async def punish_executor(guild: discord.Guild, executor_id: int, ban_user: bool = True) -> dict:
     """Strip dangerous roles and (unless ban_user=False) ban at the same time."""
     errors, roles_removed = [], 0
+    if is_protected(guild, executor_id):  # last-line safety: never punish the owners
+        return {"rolesRemoved": 0, "banned": False, "errors": ["Skipped: protected user"]}
 
     async def strip():
         nonlocal roles_removed
@@ -1898,6 +1911,8 @@ def _dangerous_grants(entry: discord.AuditLogEntry) -> list:
 
 async def revert_grant(guild: discord.Guild, target_id: int, roles: list) -> dict:
     """Take the dangerous roles straight back off the member who received them (single API call)."""
+    if is_protected(guild, target_id):  # server owner / bot owner may receive any role
+        return {"reverted": 0, "revertErrors": []}
     fixable = [r for r in roles if not r.managed and r < guild.me.top_role]
     res = {"reverted": 0, "revertErrors": [f"@{r.name} is above my role" for r in roles if r not in fixable]}
     member = guild.get_member(target_id)
@@ -1941,7 +1956,7 @@ async def handle_audit_entry(entry: discord.AuditLogEntry) -> None:
         if not bad or await is_whitelisted(guild.id, executor_id):
             return  # harmless role change, or a whitelisted user doing it
         target_id = getattr(entry.target, "id", None)
-        if target_id:  # undo the grant right now, in parallel with everything below
+        if target_id and not is_protected(guild, target_id):  # undo the grant right now, in parallel with everything below
             revert = asyncio.create_task(revert_grant(guild, target_id, bad))
             _bg.add(revert)
             revert.add_done_callback(_bg.discard)
@@ -2534,6 +2549,9 @@ def help_pages(p: str):
             ("blacklist check @user|id", "blacklisted / alt match?"),
             ("blacklist scan", "ban listed members + alts, list suspects"),
         ]),
+        ("🎮", "Games", [
+            ("blackout @user", "Blackout Duel: hidden 4x4 grid with bombs, steals, shields and scanners (alias: bo)"),
+        ]),
         ("👑", "Owner", [
             ("/set data centre", "bot owner: make this server the data centre"),
             ("gblacklist [add|remove] @user|id", "bot owner: global ban on sight"),
@@ -2757,6 +2775,11 @@ CHANGELOG = [
         "Anti-raid, anti-nuke and auto-mod commands (including `trust`, `setlog` and `history`) are for the server owner and bot owner only.",
         "Server admins keep the utility and moderation commands. Whitelist managers appointed by an owner still work.",
     ]),
+    ("Blackout Duel + owner fixes", [
+        "New game: `blackout @user` (alias `bo`), a two-player duel on a hidden 4x4 grid of bombs, charges, thieves, shields and scanners.",
+        "The bot owner and server owner can now receive any role without Nuke Guard reverting it.",
+        "The bot owner passes every command permission check and the role hierarchy checks.",
+    ]),
 ]
 
 
@@ -2946,7 +2969,7 @@ def _snipe_embed(item: dict, pos: int, total: int, label: str) -> discord.Embed:
 
 @bot.hybrid_command(name="snipe", aliases=["s"], description="Show recently deleted messages (last 2 hours)")
 @commands.guild_only()
-@commands.has_permissions(manage_messages=True)
+@owner_perms(manage_messages=True)
 async def snipe(ctx, which: str = "1"):
     """Snipe deleted messages from the last 2 hours in this channel.  ₹s  ·  ₹s 3  ·  ₹s all"""
     items = _fresh(sniped[ctx.channel.id])
@@ -2968,7 +2991,7 @@ async def snipe(ctx, which: str = "1"):
 
 @bot.hybrid_command(name="editsnipe", aliases=["es"], description="Show recently edited messages (last 2 hours)")
 @commands.guild_only()
-@commands.has_permissions(manage_messages=True)
+@owner_perms(manage_messages=True)
 async def editsnipe(ctx, n: int = 1):
     """Show the original text of recently edited messages.  ₹es  ·  ₹es 2"""
     items = _fresh(edit_sniped[ctx.channel.id])
@@ -2982,7 +3005,7 @@ async def editsnipe(ctx, n: int = 1):
 
 @bot.hybrid_command(name="clearsnipe", aliases=["cs"], description="Clear this channel's snipe cache")
 @commands.guild_only()
-@commands.has_permissions(manage_messages=True)
+@owner_perms(manage_messages=True)
 async def clearsnipe(ctx):
     """Clear the snipe cache of this channel.  ₹cs"""
     sniped.pop(ctx.channel.id, None)
@@ -3060,7 +3083,7 @@ async def channelinfo(ctx, channel: Optional[discord.TextChannel] = None):
 
 @bot.command(help="Change or reset a nickname.  ₹nick @user [new name]")
 @commands.guild_only()
-@commands.has_permissions(manage_nicknames=True)
+@owner_perms(manage_nicknames=True)
 async def nick(ctx, member: discord.Member, *, nickname: str = ""):
     if member != ctx.author and (err := can_act(ctx, member)):
         return await ctx.send(f"❌ {err}")
@@ -3419,7 +3442,7 @@ class VerifyLockConfirm(discord.ui.View):
 
 @bot.hybrid_group(name="verify", fallback="status", description="Verification game for new members")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@owner_perms(manage_guild=True)
 async def verify_cmd(ctx):
     v = gcfg(ctx.guild.id)["verify"]
     get = lambda i: ctx.guild.get_role(i) if i else None
@@ -3437,7 +3460,7 @@ async def verify_cmd(ctx):
 @app_commands.describe(channel="Where the Verify button is posted", role="Verified role, given when someone passes",
                        member_role="Optional Member role, also given when someone passes")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@owner_perms(manage_guild=True)
 async def verify_setup(ctx, channel: discord.TextChannel, role: discord.Role, member_role: Optional[discord.Role] = None):
     me = ctx.guild.me
     for r in (role, member_role):
@@ -3466,7 +3489,7 @@ async def verify_setup(ctx, channel: discord.TextChannel, role: discord.Role, me
 
 @verify_cmd.command(name="lock", description="Hide all channels from Unverified members except the verify channel")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@owner_perms(manage_guild=True)
 async def verify_lock_cmd(ctx):
     v = gcfg(ctx.guild.id)["verify"]
     ch = ctx.guild.get_channel(v["channel"]) if v["channel"] else None
@@ -3485,7 +3508,7 @@ async def verify_lock_cmd(ctx):
 
 @verify_cmd.command(name="unlock", description="Give Unverified members normal channel access again")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@owner_perms(manage_guild=True)
 async def verify_unlock_cmd(ctx):
     await ctx.defer()
     ok, failed = await verify_unlock(ctx.guild)
@@ -3495,7 +3518,7 @@ async def verify_unlock_cmd(ctx):
 
 @verify_cmd.command(name="sync", description="Remove Unverified from verified members and give it to everyone unverified")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@owner_perms(manage_guild=True)
 async def verify_sync_cmd(ctx):
     if not ctx.guild.me.guild_permissions.manage_roles:
         return await ctx.send("❌ I need **Manage Roles** for that.")
@@ -3516,7 +3539,7 @@ async def verify_sync_cmd(ctx):
 @verify_cmd.command(name="panel", description="Post the Verify button again")
 @app_commands.describe(channel="Channel to post in (default: the saved one)")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@owner_perms(manage_guild=True)
 async def verify_panel(ctx, channel: Optional[discord.TextChannel] = None):
     v = gcfg(ctx.guild.id)["verify"]
     channel = channel or (ctx.guild.get_channel(v["channel"]) if v["channel"] else None)
@@ -3531,7 +3554,7 @@ async def verify_panel(ctx, channel: Optional[discord.TextChannel] = None):
 
 @verify_cmd.command(name="enable", description="Turn verification on")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@owner_perms(manage_guild=True)
 async def verify_enable(ctx):
     v = gcfg(ctx.guild.id)["verify"]
     if not v["role"]:
@@ -3543,7 +3566,7 @@ async def verify_enable(ctx):
 
 @verify_cmd.command(name="disable", description="Turn verification off (the button stops working)")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@owner_perms(manage_guild=True)
 async def verify_disable(ctx):
     gcfg(ctx.guild.id)["verify"]["enabled"] = False
     save_config()
@@ -3745,7 +3768,7 @@ class AltReviewView(discord.ui.View):
 
     @discord.ui.button(label="Ban + blacklist", emoji="🔨", style=discord.ButtonStyle.danger)
     async def ban_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.user.guild_permissions.ban_members:
+        if not (interaction.user.guild_permissions.ban_members or is_bot_owner(interaction.user)):
             return await interaction.response.send_message("You need Ban Members.", ephemeral=True)
         err = await bl_ban(interaction.guild, self.member.id, f"Blacklist alt of {self.orig_id} (confirmed by {interaction.user})")
         if err:
@@ -3757,7 +3780,7 @@ class AltReviewView(discord.ui.View):
 
     @discord.ui.button(label="Dismiss", style=discord.ButtonStyle.secondary)
     async def dismiss_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.user.guild_permissions.ban_members:
+        if not (interaction.user.guild_permissions.ban_members or is_bot_owner(interaction.user)):
             return await interaction.response.send_message("You need Ban Members.", ephemeral=True)
         await interaction.response.edit_message(content=f"✅ Dismissed by {interaction.user.mention}.", view=None)
 
@@ -3892,7 +3915,7 @@ async def _bl_remove(ctx, scope: str, user: discord.User):
 
 @bot.hybrid_group(name="blacklist", fallback="list", description="Banned-on-sight list for this server")
 @commands.guild_only()
-@commands.has_permissions(ban_members=True)
+@owner_perms(ban_members=True)
 async def blacklist(ctx):
     """Server blacklist: banned on sight, alts too.  ₹blacklist add|remove|check|scan"""
     e = discord.Embed(title="🚫 Blacklist", description=_bl_lines(bl_server(ctx.guild.id)), color=discord.Color.dark_red())
@@ -3902,7 +3925,7 @@ async def blacklist(ctx):
 
 @blacklist.command(name="add", description="Blacklist a user: banned on sight, alts too")
 @commands.guild_only()
-@commands.has_permissions(ban_members=True)
+@owner_perms(ban_members=True)
 async def blacklist_add(ctx, user: discord.User, *, reason: str = "No reason"):
     """Ban a user now and on every rejoin; detected alts are banned too.  ₹blacklist add @user|id [reason]"""
     await _bl_add(ctx, "server", user, reason)
@@ -3910,7 +3933,7 @@ async def blacklist_add(ctx, user: discord.User, *, reason: str = "No reason"):
 
 @blacklist.command(name="remove", description="Remove a user from this server's blacklist")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
+@owner_perms(manage_guild=True)
 async def blacklist_remove(ctx, user: discord.User):
     """Remove from the blacklist (needs Manage Server).  ₹blacklist remove @user|id"""
     await _bl_remove(ctx, "server", user)
@@ -3918,7 +3941,7 @@ async def blacklist_remove(ctx, user: discord.User):
 
 @blacklist.command(name="check", description="Check if a user is blacklisted or looks like an alt")
 @commands.guild_only()
-@commands.has_permissions(ban_members=True)
+@owner_perms(ban_members=True)
 async def blacklist_check(ctx, user: discord.User):
     """Is this user blacklisted / a likely alt?  ₹blacklist check @user|id"""
     entries = bl_all(ctx.guild)
@@ -3935,7 +3958,7 @@ async def blacklist_check(ctx, user: discord.User):
 
 @blacklist.command(name="scan", description="Scan current members for blacklisted users and alts")
 @commands.guild_only()
-@commands.has_permissions(ban_members=True)
+@owner_perms(ban_members=True)
 async def blacklist_scan(ctx):
     """Ban blacklisted members / strong alts now and list possible alts.  ₹blacklist scan"""
     if ctx.interaction:
@@ -4071,6 +4094,207 @@ async def set_data(ctx):
 async def set_data_centre_prefix(ctx):
     async with ctx.typing():
         await ctx.send(await _data_centre_flow(ctx.guild))
+
+
+# ================================================================
+#  GAMES · BLACKOUT DUEL  (original game: 2 players, hidden grid, steal + shield + scanner)
+# ================================================================
+BO_TILES = ["💣"] * 4 + ["🔋"] * 5 + ["📡"] * 3 + ["🦹"] * 2 + ["🛡️"] * 2   # 16 tiles = 4x4 grid
+BO_WIN_POINTS, BO_LIVES = 4, 3
+BO_ACTIVE: set = set()  # user ids currently in a Blackout game or invite
+
+
+def _bo_hearts(n: int) -> str:
+    return "❤️" * n + "🖤" * (BO_LIVES - n)
+
+
+class BlackoutCell(discord.ui.Button):
+    def __init__(self, idx: int):
+        super().__init__(style=discord.ButtonStyle.secondary, label="?", row=idx // 4)
+        self.idx = idx
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.view.pick(interaction, self)
+
+
+class BlackoutGame(discord.ui.View):
+    def __init__(self, p1: discord.Member, p2: discord.Member):
+        super().__init__(timeout=90)  # 90s of silence = the player on turn forfeits
+        self.players = [p1, p2]
+        self.turn = random.randint(0, 1)
+        self.tiles = BO_TILES[:]
+        random.shuffle(self.tiles)
+        self.points, self.lives, self.shield = [0, 0], [BO_LIVES, BO_LIVES], [False, False]
+        self.opened, self.done, self.message = 0, False, None
+        self.log = "The grid is dark. Pick a tile."
+        self.cells = [BlackoutCell(i) for i in range(16)]
+        for c in self.cells:
+            self.add_item(c)
+
+    # ---- helpers ----
+    def _bombs_near(self, idx: int) -> int:
+        r, c = divmod(idx, 4)
+        return sum(
+            1 for dr in (-1, 0, 1) for dc in (-1, 0, 1)
+            if (dr or dc) and 0 <= r + dr < 4 and 0 <= c + dc < 4 and self.tiles[(r + dr) * 4 + c + dc] == "💣"
+        )
+
+    def embed(self, final: Optional[str] = None) -> discord.Embed:
+        rows = []
+        for i, p in enumerate(self.players):
+            mark = "▶ " if (i == self.turn and not final) else "▫ "
+            rows.append(f"{mark}**{p.display_name}**\n{_bo_hearts(self.lives[i])}  🔋 **{self.points[i]}/{BO_WIN_POINTS}**"
+                        + ("  🛡️" if self.shield[i] else ""))
+        e = discord.Embed(title="⚡ BLACKOUT DUEL", color=SCI_CYAN)
+        e.description = "\n\n".join(rows) + f"\n\n{self.log}"
+        e.set_footer(text=final or f"{self.players[self.turn].display_name}'s turn · 🔋 = go again")
+        return e
+
+    def _end(self, text: str):
+        self.done = True
+        for p in self.players:
+            BO_ACTIVE.discard(p.id)
+        for c in self.children:
+            c.disabled = True
+        self.stop()
+        return self.embed(final=text)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id not in (p.id for p in self.players):
+            await interaction.response.send_message("You're not in this duel. Start your own with the blackout command.", ephemeral=True)
+            return False
+        if interaction.data.get("custom_id") != "bo:forfeit" and interaction.user.id != self.players[self.turn].id:
+            await interaction.response.send_message("⏳ Not your turn.", ephemeral=True)
+            return False
+        return True
+
+    # ---- gameplay ----
+    async def pick(self, interaction: discord.Interaction, cell: BlackoutCell):
+        me, other = self.turn, 1 - self.turn
+        tile = self.tiles[cell.idx]
+        cell.disabled, cell.label, cell.emoji = True, None, tile
+        self.opened += 1
+        name, again = self.players[me].display_name, False
+        if tile == "💣":
+            cell.style = discord.ButtonStyle.danger
+            if self.shield[me]:
+                self.shield[me] = False
+                self.log = f"💣 **{name}** hit a bomb, but the 🛡️ shield soaked it up!"
+            else:
+                self.lives[me] -= 1
+                self.log = f"💥 **{name}** hit a bomb and lost a life!"
+        elif tile == "🔋":
+            cell.style, again = discord.ButtonStyle.success, True
+            self.points[me] += 1
+            self.log = f"🔋 **{name}** grabbed a charge and goes again!"
+        elif tile == "📡":
+            n = self._bombs_near(cell.idx)
+            cell.style, cell.label = discord.ButtonStyle.primary, str(n)
+            self.log = f"📡 **{name}** scanned: **{n}** bomb(s) touch that tile (diagonals count)."
+        elif tile == "🦹":
+            if self.points[other]:
+                self.points[other] -= 1
+                self.points[me] += 1
+                self.log = f"🦹 **{name}** stole a charge from **{self.players[other].display_name}**!"
+            else:
+                self.log = f"🦹 **{name}** found a thief tile, but there was nothing to steal."
+        else:  # 🛡️
+            self.shield[me] = True
+            self.log = f"🛡️ **{name}** picked up a shield: it blocks the next bomb."
+
+        # ---- win checks ----
+        if self.points[me] >= BO_WIN_POINTS or self.lives[other] <= 0:
+            return await interaction.response.edit_message(embed=self._end(f"🏆 {name} wins!"), view=self)
+        if self.lives[me] <= 0:
+            return await interaction.response.edit_message(
+                embed=self._end(f"🏆 {self.players[other].display_name} wins!"), view=self)
+        if self.opened >= 16:
+            a, b = self.points
+            res = "🤝 Draw!" if a == b else f"🏆 {self.players[0 if a > b else 1].display_name} wins on points!"
+            return await interaction.response.edit_message(embed=self._end(res), view=self)
+        if not again:
+            self.turn = other
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Forfeit", emoji="🏳️", style=discord.ButtonStyle.secondary, row=4, custom_id="bo:forfeit")
+    async def forfeit(self, interaction: discord.Interaction, button: discord.ui.Button):
+        loser = next(i for i, p in enumerate(self.players) if p.id == interaction.user.id)
+        self.log = f"🏳️ **{self.players[loser].display_name}** forfeited."
+        await interaction.response.edit_message(
+            embed=self._end(f"🏆 {self.players[1 - loser].display_name} wins!"), view=self)
+
+    async def on_timeout(self):
+        if self.done or not self.message:
+            return
+        loser = self.turn
+        self.log = f"⏰ **{self.players[loser].display_name}** took too long."
+        try:
+            await self.message.edit(embed=self._end(f"🏆 {self.players[1 - loser].display_name} wins!"), view=self)
+        except discord.HTTPException:
+            pass
+
+
+class BlackoutInvite(discord.ui.View):
+    def __init__(self, challenger: discord.Member, opponent: discord.Member):
+        super().__init__(timeout=60)
+        self.challenger, self.opponent, self.message, self.answered = challenger, opponent, None, False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id not in (self.challenger.id, self.opponent.id):
+            await interaction.response.send_message("This invite isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    def _release(self):
+        self.answered = True
+        BO_ACTIVE.discard(self.challenger.id)
+        BO_ACTIVE.discard(self.opponent.id)
+        self.stop()
+
+    @discord.ui.button(label="Accept", emoji="⚔️", style=discord.ButtonStyle.success)
+    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.opponent.id:
+            return await interaction.response.send_message("Only the challenged player can accept.", ephemeral=True)
+        self.answered = True
+        self.stop()
+        game = BlackoutGame(self.challenger, self.opponent)  # both stay in BO_ACTIVE until the game ends
+        game.message = interaction.message
+        await interaction.response.edit_message(content=None, embed=game.embed(), view=game)
+
+    @discord.ui.button(label="Decline", emoji="✖️", style=discord.ButtonStyle.danger)
+    async def decline(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self._release()
+        await interaction.response.edit_message(content="❌ Duel cancelled.", embed=None, view=None)
+
+    async def on_timeout(self):
+        if self.answered:
+            return
+        self._release()
+        try:
+            await self.message.edit(content="⌛ Invite expired.", embed=None, view=None)
+        except (discord.HTTPException, AttributeError):
+            pass
+
+
+@bot.hybrid_command(name="blackout", aliases=["bo"], description="Challenge someone to a Blackout Duel (4x4 hidden grid)")
+@commands.guild_only()
+async def blackout_cmd(ctx: commands.Context, opponent: discord.Member):
+    if opponent.bot or opponent.id == ctx.author.id:
+        return await ctx.send("❌ Pick another real member to duel.")
+    if ctx.author.id in BO_ACTIVE or opponent.id in BO_ACTIVE:
+        return await ctx.send("❌ One of you is already in a Blackout game.")
+    BO_ACTIVE.update({ctx.author.id, opponent.id})
+    e = discord.Embed(title="⚡ BLACKOUT DUEL", color=SCI_CYAN, description=(
+        f"{ctx.author.mention} challenges {opponent.mention}!\n\n"
+        "**Rules:** 16 hidden tiles, take turns opening one.\n"
+        "🔋 charge: +1 point and **go again**\n"
+        "💣 bomb: lose a life (3 lives)\n"
+        "🦹 thief: steal 1 point from your rival\n"
+        "🛡️ shield: blocks your next bomb\n"
+        "📡 scanner: shows how many bombs touch it (diagonals too)\n\n"
+        f"First to **{BO_WIN_POINTS} points** wins, or last one alive."))
+    view = BlackoutInvite(ctx.author, opponent)
+    view.message = await ctx.send(content=opponent.mention, embed=e, view=view)
 
 
 # ---------------- error handling ----------------
