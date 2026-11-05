@@ -746,6 +746,19 @@ def setup(app, bot, ns):
              "rows": [{"usage": u, "desc": d} for u, d in rows]}
             for e, t, rows in ns["help_pages"](ns["PREFIX"])])
 
+    @guarded
+    async def games_api(req, s, _):
+        games = ns["_all_games"]()
+        usage = {n: a for n, (_d, _c, a) in ns["ARCADE"].items()}
+        cats = [("classic", "🏛", "Classic")] + [(k, e, t) for k, (e, t) in ns["ARCADE_CATS"].items() if k != "classic"]
+        out = []
+        for k, e, t in cats:
+            rows = [{"usage": (n + " " + usage[n]).strip() if usage.get(n) else n, "desc": d.split(" (")[0]}
+                    for n, (d, c) in games.items() if c == k]
+            if rows:
+                out.append({"emoji": e, "title": t, "secure": False, "rows": rows})
+        return web.json_response(out)
+
     r = app.router
     r.add_get("/dashboard", page)
     r.add_get("/dashboard/login", login)
@@ -753,6 +766,7 @@ def setup(app, bot, ns):
     r.add_get("/dashboard/logout", logout)
     r.add_get("/api/me", me)
     r.add_get("/api/help", help_api)
+    r.add_get("/api/games", games_api)
     r.add_get(r"/api/guild/{gid:\d+}", detail)
     r.add_get(r"/api/guild/{gid:\d+}/state", state)
     r.add_get(r"/api/guild/{gid:\d+}/scan", scan)
@@ -959,7 +973,7 @@ out:'<path d="M9 4H5v16h4M16 8l4 4-4 4M20 12H9"/>',arrow:'<path d="M5 12h14M13 6
 const ic=n=>`<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
 const NAV=[['PROTECTION & RECOVERY',[['antiraid','Anti-Raid','siren'],['antinuke','Anti-Nuke','shield'],['watch','Risk Watchlist','alert'],['quarantine','Quarantine','lock'],['verify','Verification','shield'],['members','Members','users'],['warnings','Warnings','alert']]],
 ['OVERVIEW',[['summary','Summary','grid'],['feed','Threat Feed','pulse'],['updates','Updates','spark'],['help','Help Centre','compass']]],
-['COMMUNITY',[['announce','Announcements','spark'],['invites','Invites','users']]],
+['COMMUNITY',[['announce','Announcements','spark'],['invites','Invites','users'],['games','Games','compass']]],
 ['CONFIGURE',[['access','Dashboard Access','lock'],['trusted','Trusted Members','users'],['safe','Channel Protection','shield'],['settings','Settings','cog'],['limits','Detection Limits','sliders']]]];
 const PSC={antiraid:'antiraid',feed:'antiraid',antinuke:'antinuke',watch:'members',warnings:'members',members:'members',quarantine:'quarantine',verify:'verify',announce:'announce',invites:'announce',trusted:'config',safe:'config',settings:'config',limits:'config'};
 const can=pg=>pg==='access'?!!G.root:!PSC[pg]||!!G.access[PSC[pg]];
@@ -1097,7 +1111,7 @@ function sfilter(v){v=v.toLowerCase().trim();document.querySelectorAll('.sfgrp')
 function show(){if(!PAGES[page]||!can(page))page='summary';$('#main').innerHTML=PAGES[page]();
  const lv=PSC[page]&&G.access[PSC[page]],m=$('#main');m.classList.toggle('ro',lv==='view');
  if(lv==='view'){m.querySelectorAll('button,input,select,textarea').forEach(e=>{if(!(e.dataset.act==='reload'||e.id==='mq'||e.id==='sq'))e.disabled=true});m.insertAdjacentHTML('afterbegin','<div class="pill warn"><span class="dot"></span>View-only access. Ask the server owner for Manage to change things.</div>')}
- $('#nav').innerHTML=navHtml();history.replaceState(null,'','#'+gid+'/'+page);if(page==='members')runSearch();if(page==='announce')annPrev();if(page==='help')loadHelp();const key=gid+'/'+page;post(key!==lastRendered);lastRendered=key}
+ $('#nav').innerHTML=navHtml();history.replaceState(null,'','#'+gid+'/'+page);if(page==='members')runSearch();if(page==='announce')annPrev();if(page==='help')loadHelp();if(page==='games')loadGames();const key=gid+'/'+page;post(key!==lastRendered);lastRendered=key}
 async function openGuild(id,pg){gid=id;if(pg&&PAGES[pg])page=pg;scanCache='';lastRendered='';skel();try{G=await api('/api/guild/'+gid)}catch(e){if(!e.login)pickerView();throw e}G.checked=new Date().toLocaleString();shell();show();window.scrollTo(0,0);
  clearInterval(timer);timer=setInterval(async()=>{if(document.hidden)return;try{Object.assign(G,await api(`/api/guild/${gid}/state`));G.checked=new Date().toLocaleString();
   if(['summary','antiraid','feed','quarantine'].includes(page)&&!/INPUT|SELECT/.test(document.activeElement.tagName))show()}catch(e){if(e.login)loginView()}},10000)}
@@ -1105,12 +1119,12 @@ async function init(){try{ME=await api('/api/me')}catch(e){return loginView()}
  if(!ME.guilds.length){app.innerHTML='<div class="panel login"><h2>No access yet</h2><p class="sub">Dashboard access is delegated. Ask the server owner to run the dashaccess command for you.</p><a href="/dashboard/logout">Sign out</a></div>';return}
  const [h,pg]=location.hash.slice(1).split('/');const g=ME.guilds.find(x=>x.id===h)||(ME.guilds.length===1&&ME.guilds[0]);
  g?await openGuild(g.id,pg):pickerView()}
-document.addEventListener('input',e=>{if(e.target.id==='pq'){pq=e.target.value;cardsHtml()}if(e.target.id==='mq'){mq=e.target.value;clearTimeout(mt);mt=setTimeout(runSearch,300)}if(e.target.id==='ns'){term=e.target.value;$('#nav').innerHTML=navHtml()}if(e.target.id==='hq'){hq=e.target.value;helpGrid(false)}if(['annK','annT','annB'].includes(e.target.id))annPrev()});
+document.addEventListener('input',e=>{if(e.target.id==='pq'){pq=e.target.value;cardsHtml()}if(e.target.id==='mq'){mq=e.target.value;clearTimeout(mt);mt=setTimeout(runSearch,300)}if(e.target.id==='ns'){term=e.target.value;$('#nav').innerHTML=navHtml()}if(e.target.id==='hq'){hq=e.target.value;helpGrid(false)}if(e.target.id==='gq'){gq=e.target.value;gameGrid(false)}if(['annK','annT','annB'].includes(e.target.id))annPrev()});
 document.addEventListener('keydown',e=>{if(e.key==='/'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)&&$('#ns')){e.preventDefault();$('#ns').focus()}});
 app.onclick=async e=>{const b=e.target.closest('[data-act]');if(!b)return;const a=b.dataset.act,p='/api/guild/'+gid;
  if(a==='menu'){$('#shell').classList.toggle('open');return}
  if(a==='hcopy'){const c=b.dataset.cmd;(navigator.clipboard?navigator.clipboard.writeText(c):Promise.reject()).then(()=>toast('Copied '+c,'ok'),()=>toast('Copy failed. Select it by hand.','bad'));b.classList.add('done');setTimeout(()=>b.classList.remove('done'),900);return}
- if(a==='hmod'){hm=+b.dataset.m;helpGrid(true);return}
+ if(a==='hmod'){hm=+b.dataset.m;helpGrid(true);return}if(a==='gmod'){gm=+b.dataset.m;gameGrid(true);return}
  if(a==='nav'){page=b.dataset.page;$('#shell').classList.remove('open');show();window.scrollTo(0,0);return}
  if(a==='servers'){pickerView();return}
  if(a==='fav'){toggleFav(b.dataset.id);cardsHtml();return}
@@ -1152,7 +1166,7 @@ app.onclick=async e=>{const b=e.target.closest('[data-act]');if(!b)return;const 
  }catch(err){if(err.login)loginView();else toast(err.message,'bad')}finally{b.disabled=false}};
 /* ---------- v2: effects, toasts, skeleton, help centre ---------- */
 const reduced=matchMedia('(prefers-reduced-motion:reduce)').matches;
-let hq='',hm=-1,helpData=null,busyN=0,lastRendered='';
+let hq='',hm=-1,helpData=null,gq='',gm=-1,gameData=null,busyN=0,lastRendered='';
 function busy(d){busyN=Math.max(0,busyN+d);const b=$('#bar');if(!b)return;
  if(busyN){b.style.opacity=1;b.style.width='70%'}else{b.style.width='100%';setTimeout(()=>{if(!busyN){b.style.opacity=0;setTimeout(()=>{if(!busyN)b.style.width='0'},350)}},200)}}
 function toast(msg,kind){const box=$('#toasts');if(!box)return;const t=document.createElement('div');t.className='toast '+(kind||'');t.textContent=msg;box.appendChild(t);
@@ -1186,6 +1200,25 @@ function helpGrid(animate){const g=$('#hgrid'),mm=$('#hmods');if(!g||!helpData)r
 async function loadHelp(){try{if(!helpData)helpData=await api('/api/help');if(page!=='help')return;const d=helpData,t=$('#htiles');
  if(t){const b=t.querySelectorAll('b');b[0].textContent=d.length;b[1].textContent=d.reduce((a,m)=>a+m.rows.length,0);b[2].textContent=d.reduce((a,m)=>a+m.rows.filter(r=>r.usage[0]==='/').length,0);countUp(t)}
  helpGrid(true)}catch(e){if(e.login)loginView();else toast(e.message,'bad')}}
+/* ---------- games page ---------- */
+PAGES.games=()=>head('Games','Every arcade game. Search, filter by category, click a card to copy the command.')+
+ `<div class="tiles" id="gtiles"><div>Categories<b>—</b></div><div>Games<b>—</b></div><div>Play anywhere<b>/play</b></div><div>Prefix<b>${esc(G.prefix)}</b></div></div>
+ <section class="panel hhero"><label class="search">${ic('search')}<input id="gq" type="text" placeholder="Search games… try “race”, “quiz”, “duel”" value="${esc(gq)}" autocomplete="off"></label><div class="hmods" id="gmods"></div></section>
+ <div class="hgrid" id="ggrid">${'<div class="sk" style="height:96px;border-radius:14px"></div>'.repeat(6)}</div>`;
+function gameGrid(animate){const g=$('#ggrid'),mm=$('#gmods');if(!g||!gameData)return;
+ const terms=gq.toLowerCase().split(/\s+/).filter(Boolean),pf=G.prefix,hit=(m,r)=>{const h=(r.usage+' '+r.desc+' '+m.title).toLowerCase();return terms.every(x=>h.includes(x))};
+ const counts=gameData.map(m=>m.rows.filter(r=>hit(m,r)).length),rows=[];
+ gameData.forEach((m,mi)=>{if(gm<0||gm===mi)m.rows.forEach(r=>{if(hit(m,r))rows.push({m,r})})});
+ mm.innerHTML=`<button class="hm ${gm<0?'on':''}" data-act="gmod" data-m="-1">All <b>${counts.reduce((a,b)=>a+b,0)}</b></button>`+
+  gameData.map((m,mi)=>`<button class="hm ${gm===mi?'on':''}" data-act="gmod" data-m="${mi}">${m.emoji} ${esc(m.title)} <b>${counts[mi]}</b></button>`).join('');
+ g.classList.toggle('re',!animate);
+ g.innerHTML=rows.length?rows.map(({m,r})=>{const c=pf+r.usage;
+  return `<button class="hc" data-act="hcopy" data-cmd="${esc(c)}"><span class="ht"><span>${m.emoji} ${esc(m.title)}</span><span class="cp">COPY</span></span><code>${esc(c)}</code><span class="hd">${esc(r.desc)}</span></button>`}).join(''):
+  '<p class="mut">No games match. Try fewer words.</p>';
+ stagger(g)}
+async function loadGames(){try{if(!gameData)gameData=await api('/api/games');if(page!=='games')return;const d=gameData,t=$('#gtiles');
+ if(t){const b=t.querySelectorAll('b');b[0].textContent=d.length;b[1].textContent=d.reduce((a,m)=>a+m.rows.length,0);countUp(t)}
+ gameGrid(true)}catch(e){if(e.login)loginView();else toast(e.message,'bad')}}
 /* ---------- pointer + canvas effects ---------- */
 document.addEventListener('pointermove',e=>{const t=e.target.closest&&e.target.closest('.panel,.gc,.card2,.tiles>div,.hc');if(t){const r=t.getBoundingClientRect();t.style.setProperty('--mx',(e.clientX-r.left)+'px');t.style.setProperty('--my',(e.clientY-r.top)+'px')}},{passive:true});
 document.addEventListener('pointerdown',e=>{const b=e.target.closest&&e.target.closest('button,.btn');if(!b||b.disabled||reduced||b.closest('nav')||b.classList.contains('switch'))return;

@@ -3015,13 +3015,15 @@ def help_pages(p: str):
             ("blacklist scan", "ban listed members + alts, list suspects"),
         ]),
         ("🎮", "Games", [
-            ("games", "list all 21 games"),
-            ("blackout|tictactoe|connect4|quickdraw @user", "2-player duels (invite + accept)"),
-            ("rps|blackjack|slots|flip|eightball", "quick solo games and luck"),
-            ("lightsout|mines|memory|simon", "puzzle and memory games"),
-            ("trivia|guess|hangman|wordle", "brain games"),
-            ("wyr", "Would You Rather, the whole channel votes"),
-            ("scramble|mathrace|typerace", "group races: first to type it wins"),
+            ("games", "browse all 100 games with buttons"),
+            ("play <game> [@user]", "launch any game (slash autocomplete)"),
+            ("carrace", "🏎 Turbo Rush multiplayer car race"),
+            ("capitals · flags · space · science…", "25 quiz games (solo)"),
+            ("reverse · sumrace · flagrace…", "16 type races (first to type it wins)"),
+            ("dice · wheel · scratch · roulette…", "10 luck games"),
+            ("highlow · whack · treasure · doors…", "10 skill games"),
+            ("dicewar · tugwar · rpsduel · mathduel @user", "duels (invite + accept)"),
+            ("thisorthat · bombpass · wordchain…", "group games for the whole channel"),
         ]),
         ("📡", "Announcements", [
             ("announce", "open the broadcast control panel (Manage Server)"),
@@ -3079,21 +3081,10 @@ def help_embed(idx: int, p: str) -> discord.Embed:
     total = sum(len(r) for _, _, r in pages)
     color = discord.Color(HELP_COLORS[idx % len(HELP_COLORS)])
     if idx == 0:
-        top = max(len(r) for _, _, r in pages)
-        mods = "\n".join(f"[{i:02d}] {t.upper()[:16].ljust(16, '·')} {'▰' * max(1, round(8 * len(r) / top))}"
-                         f"{'▱' * (8 - max(1, round(8 * len(r) / top)))} {len(r):>2}"
-                         for i, (e_, t, r) in enumerate(pages))
         e = discord.Embed(
-            title=f"◤ {name} // HELP CENTRE ◢",
-            description=(f"```\n> SYSTEM ONLINE\n> PREFIX   : {p}  (slash commands too)\n"
-                         f"> MODULES  : {len(pages)}\n> COMMANDS : {total}\n```"
-                         f"**◈ MODULES**\n```\n{mods}\n```"), color=color)
-        e.add_field(name="◈ QUICK START", inline=False, value="\n".join([
-            f"▸ Pick a module with the **selector** below, or use **PREV / NEXT**",
-            f"▸ Press **SEARCH** or type `{p}help mute someone` to scan for a command",
-            f"▸ `{p}help <command>` shows one command in detail"]))
-        e.add_field(name="◈ MODULE 00 // CORE", inline=False,
-                    value="\n".join(_help_line(p, u, d) for u, d in rows))
+            title=f"◤ {name} // HELP ◢", color=color,
+            description=f"Prefix `{p}` · slash too · **{len(pages) - 1}** modules · **{total}** commands\n"
+                        f"Tap a module below, or press **SEARCH**.\n`{p}help mute someone` also works.")
         if bot.user:
             e.set_thumbnail(url=bot.user.display_avatar.url)
     else:
@@ -3143,65 +3134,67 @@ class HelpSearchModal(discord.ui.Modal, title="⟡ SCAN THE COMMAND DATABASE"):
         await interaction.response.edit_message(embed=help_search_embed(self.hv.prefix, str(self.query)), view=self.hv)
 
 
+HELP_SHORT = {"Security Anti-Nuke": "Anti-Nuke", "Verification": "Verify", "Announcements": "Announce"}
+
+
 class HelpView(discord.ui.View):
+    """Module buttons (4 per row) + HOME / SEARCH / CLOSE. One message, edited in place, so the channel never floods."""
     def __init__(self, author_id: int, prefix: str, dash_url: Optional[str] = None):
         super().__init__(timeout=240)
-        self.author_id = author_id
-        self.prefix = prefix
-        self.idx = 0
-        self.message = None
-        pages = help_pages(prefix)
-        self.select = discord.ui.Select(
-            placeholder="⟡ SELECT MODULE…",
-            options=[discord.SelectOption(label=t, value=str(i), emoji=e,
-                                          description=("🔐 owners only · " if t in SECURE_MODULES else "") + f"{len(r)} commands")
-                     for i, (e, t, r) in enumerate(pages)],
-            row=0,
-        )
-        self.select.callback = self.on_select
-        self.add_item(self.select)
+        self.author_id, self.prefix, self.idx, self.message = author_id, prefix, 0, None
+        self.mods = {}
+        for k, (emoji, title, _rows) in enumerate(help_pages(prefix)):
+            if k == 0:
+                continue
+            b = discord.ui.Button(label=HELP_SHORT.get(title, title)[:80], emoji=emoji,
+                                  style=discord.ButtonStyle.secondary, row=(k - 1) // 4)
+            b.callback = self._mk(k)
+            self.mods[k] = b
+            self.add_item(b)
+        self.add_item(self._nav("HOME", "🏠", discord.ButtonStyle.primary, self._home))
+        self.add_item(self._nav("SEARCH", "🔍", discord.ButtonStyle.success, self._search))
+        self.add_item(self._nav("CLOSE", "✖️", discord.ButtonStyle.danger, self._close))
         if dash_url:
-            self.add_item(discord.ui.Button(label="DASHBOARD", emoji="🛰️", url=dash_url, row=2))
+            self.add_item(discord.ui.Button(label="DASHBOARD", emoji="🛰️", url=dash_url, row=4))
+
+    def _nav(self, label, emoji, style, cb):
+        b = discord.ui.Button(label=label, emoji=emoji, style=style, row=4)
+        b.callback = cb
+        return b
+
+    def _mk(self, k):
+        async def cb(i: discord.Interaction):
+            await self._go(i, k)
+        return cb
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
-            await interaction.response.send_message("That menu isn't yours. Run the help command yourself.",
-                                                    ephemeral=True)
+            await interaction.response.send_message("That menu isn't yours. Run the help command yourself.", ephemeral=True)
             return False
         return True
 
     async def _go(self, interaction: discord.Interaction, idx: int):
-        self.idx = idx % len(help_pages(self.prefix))
-        self.select.placeholder = f"⟡ MODULE {self.idx:02d} · {help_pages(self.prefix)[self.idx][1].upper()}"
-        await interaction.response.edit_message(embed=help_embed(self.idx, self.prefix), view=self)
+        self.idx = idx
+        for k, b in self.mods.items():
+            b.style = discord.ButtonStyle.primary if k == idx else discord.ButtonStyle.secondary
+        await interaction.response.edit_message(embed=help_embed(idx, self.prefix), view=self)
 
-    async def on_select(self, interaction: discord.Interaction):
-        await self._go(interaction, int(self.select.values[0]))
-
-    @discord.ui.button(label="PREV", emoji="◀️", style=discord.ButtonStyle.secondary, row=1)
-    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._go(interaction, self.idx - 1)
-
-    @discord.ui.button(label="HOME", emoji="🏠", style=discord.ButtonStyle.primary, row=1)
-    async def home_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _home(self, interaction: discord.Interaction):
         await self._go(interaction, 0)
 
-    @discord.ui.button(label="NEXT", emoji="▶️", style=discord.ButtonStyle.secondary, row=1)
-    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._go(interaction, self.idx + 1)
-
-    @discord.ui.button(label="SEARCH", emoji="🔍", style=discord.ButtonStyle.success, row=1)
-    async def search_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _search(self, interaction: discord.Interaction):
         await interaction.response.send_modal(HelpSearchModal(self))
 
-    @discord.ui.button(label="CLOSE", emoji="✖️", style=discord.ButtonStyle.danger, row=1)
-    async def close_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _close(self, interaction: discord.Interaction):
         self.stop()
         await interaction.response.defer()
         try:
             await interaction.delete_original_response()
         except discord.HTTPException:
-            pass
+            try:
+                await interaction.message.delete()
+            except discord.HTTPException:
+                pass
 
     async def on_timeout(self):
         for item in self.children:
@@ -3235,16 +3228,7 @@ async def help_cmd(ctx, *, query: Optional[str] = None):
     if ctx.guild and dashboard.BASE and dashboard.SECRET and dashboard.CLIENT_SECRET:
         dash_url = f"{dashboard.BASE}/dashboard#{ctx.guild.id}/help"
     view = HelpView(ctx.author.id, p, dash_url)
-    msg = await ctx.send(embed=help_boot_embed(0))
-    try:
-        for step in (1, 2):  # short boot animation, then the real menu
-            await asyncio.sleep(0.45)
-            await msg.edit(embed=help_boot_embed(step))
-        await asyncio.sleep(0.45)
-        await msg.edit(embed=help_embed(0, p), view=view)
-    except discord.HTTPException:
-        pass
-    view.message = msg
+    view.message = await ctx.send(embed=help_embed(0, p), view=view)
 
 
 # ---------------- /whatsnew (changelog, oldest -> newest) ----------------
@@ -5966,12 +5950,1857 @@ GAME_LIST = [
 ]
 
 
-@bot.hybrid_command(name="games", aliases=["arcade"], description="List every game")
+# ================================================================
+#  ARCADE 2 · 79 more games (100 total) + the special car race
+#  New games are prefix commands (a bot can only have 100 slash commands);
+#  `/play <game>` launches any of the 100 from slash.
+# ================================================================
+ARCADE: dict = {}   # name -> (description, category, usage args)
+ARCADE_CATS = {
+    "classic": ("🏛", "Classic"), "quiz": ("🧠", "Quiz"), "type": ("⌨", "Type Race"),
+    "luck": ("🎲", "Luck"), "skill": ("🕹", "Skill"), "duel": ("⚔", "Duels"), "group": ("👥", "Group"),
+    "race": ("🏎", "Racing"),
+}
+
+
+def arcade(name: str, desc: str, cat: str, aliases=(), args: str = ""):
+    """Register a prefix-only game command and remember it for the games menu and /play."""
+    def deco(fn):
+        fn = commands.guild_only()(fn)
+        c = bot.command(name=name, aliases=list(aliases), help=desc)(fn)
+        ARCADE[name] = (desc, cat, args)
+        return c
+    return deco
+
+
+def _flag(code: str) -> str:
+    return "".join(chr(0x1F1E6 + ord(ch) - 65) for ch in code)
+
+
+def _plain(s: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", s.lower()) if unicodedata.category(c) != "Mn").strip()
+
+
+# ---------------------------------------------------------------- quiz engine
+class QuizView(discord.ui.View):
+    """One multiple-choice question. Solo: first press decides. Duel: first CORRECT press wins the point."""
+    def __init__(self, players, title, q, answer, wrong, n, total, secs=20):
+        super().__init__(timeout=secs)
+        self.players, self.title, self.q, self.answer = players, title, q, answer
+        self.n, self.total, self.secs = n, total, secs
+        self.winner, self.out, self.message = None, set(), None
+        opts = [answer] + list(wrong)[:3]
+        random.shuffle(opts)
+        for k, o in enumerate(opts):
+            self.add_item(GameButton(o, label=str(o)[:80], row=k // 2))
+
+    def embed(self, text=None):
+        return gem(f"{self.title} {self.n}/{self.total}", text or f"**{self.q}**", f"{self.secs} seconds")
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id not in (p.id for p in self.players):
+            await i.response.send_message("That's not your game. Start your own!", ephemeral=True)
+            return False
+        if i.user.id in self.out:
+            await i.response.send_message("You already answered this one.", ephemeral=True)
+            return False
+        return True
+
+    def _reveal(self):
+        for c in self.children:
+            c.disabled = True
+            if c.value == self.answer:
+                c.style = discord.ButtonStyle.success
+
+    async def on_pick(self, i, button):
+        if button.value == self.answer:
+            self.winner = i.user
+            self._reveal()
+            self.stop()
+            return await i.response.edit_message(
+                embed=self.embed(f"**{self.q}**\n\n✅ {i.user.display_name} got it: **{self.answer}**"), view=self)
+        self.out.add(i.user.id)
+        button.disabled, button.style = True, discord.ButtonStyle.danger
+        if len(self.out) >= len(self.players):
+            self._reveal()
+            self.stop()
+            return await i.response.edit_message(embed=self.embed(f"**{self.q}**\n\n❌ It was **{self.answer}**."), view=self)
+        await i.response.edit_message(
+            embed=self.embed(f"**{self.q}**\n\n❌ {i.user.display_name} missed. Someone else can still answer!"), view=self)
+
+    async def on_timeout(self):
+        for c in self.children:
+            c.disabled = True
+
+
+async def run_quiz(ctx, title: str, gen, rounds: int = 5, players=None, secs: int = 20, msg=None):
+    players = players or [ctx.author]
+    score = {p.id: 0 for p in players}
+    try:
+        for n in range(1, rounds + 1):
+            q, a, w = gen()
+            v = QuizView(players, title, q, a, w, n, rounds, secs)
+            if msg is None:
+                msg = await ctx.send(embed=v.embed(), view=v)
+            else:
+                await msg.edit(content=None, embed=v.embed(), view=v)
+            v.message = msg
+            await v.wait()
+            if v.winner is not None:
+                score[v.winner.id] += 1
+            elif len(v.out) < len(players):
+                v._reveal()
+                await msg.edit(embed=v.embed(f"**{q}**\n\n⏰ Time's up! It was **{a}**."), view=v)
+            await asyncio.sleep(1.6)
+        if len(players) == 1:
+            s = score[players[0].id]
+            grade = "🏆" if s == rounds else "🔥" if s >= rounds * 0.8 else "😎" if s >= rounds * 0.6 else "🙂" if s >= rounds * 0.4 else "😅"
+            return await msg.edit(embed=gem(f"{title} RESULT", f"{grade} You scored **{s}/{rounds}**!"), view=None)
+        a, b = players
+        sa, sb = score[a.id], score[b.id]
+        res = "🤝 Draw!" if sa == sb else f"🏆 **{(a if sa > sb else b).display_name}** wins!"
+        await msg.edit(embed=gem(f"{title} RESULT", f"**{a.display_name}** {sa} — {sb} **{b.display_name}**\n\n{res}"), view=None)
+    finally:
+        for p in players:
+            G_BUSY.discard(p.id)
+
+
+def dict_gen(pairs: list, qfmt: str):
+    """Question about a key whose answer is the value; wrong answers come from the other values."""
+    bag = []
+
+    def gen():
+        nonlocal bag
+        if not bag:
+            bag = random.sample(pairs, len(pairs))
+        k, v = bag.pop()
+        others = list({x[1] for x in pairs if x[1] != v})
+        return qfmt.format(k), v, random.sample(others, 3)
+    return gen
+
+
+def list_gen(items: list):
+    """Hand-written (question, answer, wrong-list) items, never repeating until the pool is used."""
+    bag = []
+
+    def gen():
+        nonlocal bag
+        if not bag:
+            bag = random.sample(items, len(items))
+        return bag.pop()
+    return gen
+
+
+def _near(ans: int, lo: int = 1) -> list:
+    pool = [ans + d for d in (-10, -5, -3, -2, -1, 1, 2, 3, 5, 10) if ans + d >= lo]
+    return [str(x) for x in random.sample(pool, 3)]
+
+
+def _reg_quiz(name, title, desc, gen, aliases=(), rounds=5):
+    @arcade(name, desc, "quiz", aliases)
+    async def _cmd(ctx):
+        await run_quiz(ctx, title, gen, rounds)
+
+
+# ---------------------------------------------------------------- quiz data
+CAPITALS = [("France", "Paris"), ("Japan", "Tokyo"), ("Italy", "Rome"), ("Spain", "Madrid"), ("Germany", "Berlin"),
+            ("Egypt", "Cairo"), ("Canada", "Ottawa"), ("Australia", "Canberra"), ("Brazil", "Brasília"),
+            ("India", "New Delhi"), ("China", "Beijing"), ("Russia", "Moscow"), ("Mexico", "Mexico City"),
+            ("Argentina", "Buenos Aires"), ("Turkey", "Ankara"), ("Greece", "Athens"), ("Portugal", "Lisbon"),
+            ("Norway", "Oslo"), ("Sweden", "Stockholm"), ("Poland", "Warsaw"), ("Kenya", "Nairobi"),
+            ("Thailand", "Bangkok"), ("Vietnam", "Hanoi"), ("South Korea", "Seoul"), ("Peru", "Lima"),
+            ("Chile", "Santiago"), ("Cuba", "Havana"), ("Ireland", "Dublin"), ("Austria", "Vienna"),
+            ("Pakistan", "Islamabad"), ("Saudi Arabia", "Riyadh"), ("Nigeria", "Abuja"), ("Morocco", "Rabat"),
+            ("Finland", "Helsinki"), ("Switzerland", "Bern"), ("Netherlands", "Amsterdam"), ("Belgium", "Brussels"),
+            ("Denmark", "Copenhagen"), ("Hungary", "Budapest"), ("Indonesia", "Jakarta")]
+
+FLAG_CODES = [("FR", "France"), ("JP", "Japan"), ("IT", "Italy"), ("ES", "Spain"), ("DE", "Germany"),
+              ("GB", "United Kingdom"), ("US", "United States"), ("CA", "Canada"), ("BR", "Brazil"), ("IN", "India"),
+              ("CN", "China"), ("RU", "Russia"), ("MX", "Mexico"), ("AR", "Argentina"), ("TR", "Turkey"),
+              ("GR", "Greece"), ("PT", "Portugal"), ("NO", "Norway"), ("SE", "Sweden"), ("PL", "Poland"),
+              ("KR", "South Korea"), ("AU", "Australia"), ("EG", "Egypt"), ("ZA", "South Africa"), ("NG", "Nigeria"),
+              ("IE", "Ireland"), ("CH", "Switzerland"), ("NL", "Netherlands"), ("BE", "Belgium"), ("PK", "Pakistan"),
+              ("SA", "Saudi Arabia"), ("TH", "Thailand"), ("VN", "Vietnam"), ("ID", "Indonesia"), ("CL", "Chile"),
+              ("CU", "Cuba"), ("KE", "Kenya"), ("FI", "Finland"), ("DK", "Denmark"), ("AT", "Austria")]
+FLAGS = [(_flag(c), n) for c, n in FLAG_CODES]
+
+ANIMAL_SOUNDS = [("🐄", "Moo"), ("🐶", "Woof"), ("🐱", "Meow"), ("🐑", "Baa"), ("🐷", "Oink"), ("🐴", "Neigh"),
+                 ("🦆", "Quack"), ("🐸", "Ribbit"), ("🦁", "Roar"), ("🐍", "Hiss"), ("🐝", "Buzz"), ("🐺", "Howl"),
+                 ("🐔", "Cluck"), ("🦉", "Hoot"), ("🐘", "Trumpet"), ("🐦", "Tweet")]
+
+ANIMALS = [("🦊", "Fox"), ("🐼", "Panda"), ("🦒", "Giraffe"), ("🐧", "Penguin"), ("🦘", "Kangaroo"), ("🐨", "Koala"),
+           ("🦓", "Zebra"), ("🐙", "Octopus"), ("🦋", "Butterfly"), ("🐢", "Turtle"), ("🦈", "Shark"),
+           ("🐬", "Dolphin"), ("🦅", "Eagle"), ("🦜", "Parrot"), ("🐘", "Elephant"), ("🦏", "Rhino"),
+           ("🦔", "Hedgehog"), ("🦩", "Flamingo"), ("🐊", "Crocodile"), ("🦥", "Sloth"), ("🦦", "Otter")]
+
+SPACE_Q = [
+    ("Which planet is the Red Planet?", "Mars", ["Venus", "Jupiter", "Mercury"]),
+    ("Largest planet in our solar system?", "Jupiter", ["Saturn", "Neptune", "Earth"]),
+    ("Which planet has the most famous rings?", "Saturn", ["Mars", "Mercury", "Venus"]),
+    ("Closest planet to the Sun?", "Mercury", ["Venus", "Earth", "Mars"]),
+    ("What is our galaxy called?", "Milky Way", ["Andromeda", "Triangulum", "Whirlpool"]),
+    ("A star's giant death explosion is a…", "Supernova", ["Nebula", "Quasar", "Comet"]),
+    ("First person to walk on the Moon?", "Neil Armstrong", ["Buzz Aldrin", "Yuri Gagarin", "John Glenn"]),
+    ("First human in space?", "Yuri Gagarin", ["Neil Armstrong", "Alan Shepard", "Buzz Aldrin"]),
+    ("Which planet has the Great Red Spot?", "Jupiter", ["Mars", "Saturn", "Neptune"]),
+    ("Which planet spins tilted on its side?", "Uranus", ["Neptune", "Saturn", "Mars"]),
+    ("Hottest planet in the solar system?", "Venus", ["Mercury", "Mars", "Jupiter"]),
+    ("How many planets orbit the Sun?", "8", ["7", "9", "10"]),
+    ("The Sun is a…", "Star", ["Planet", "Comet", "Moon"]),
+    ("What force keeps planets in orbit?", "Gravity", ["Magnetism", "Friction", "Inertia"]),
+    ("Earth's natural satellite is…", "The Moon", ["Phobos", "Titan", "Europa"]),
+]
+
+ELEMENTS = [("H", "Hydrogen"), ("He", "Helium"), ("Li", "Lithium"), ("C", "Carbon"), ("N", "Nitrogen"), ("O", "Oxygen"),
+            ("Na", "Sodium"), ("Mg", "Magnesium"), ("Al", "Aluminium"), ("Si", "Silicon"), ("P", "Phosphorus"),
+            ("S", "Sulfur"), ("Cl", "Chlorine"), ("K", "Potassium"), ("Ca", "Calcium"), ("Fe", "Iron"),
+            ("Cu", "Copper"), ("Zn", "Zinc"), ("Ag", "Silver"), ("Au", "Gold"), ("Hg", "Mercury"), ("Pb", "Lead"),
+            ("Sn", "Tin"), ("Ne", "Neon"), ("Ar", "Argon"), ("U", "Uranium")]
+
+MORSE = {"A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".", "F": "..-.", "G": "--.", "H": "....", "I": "..",
+         "J": ".---", "K": "-.-", "L": ".-..", "M": "--", "N": "-.", "O": "---", "P": ".--.", "Q": "--.-",
+         "R": ".-.", "S": "...", "T": "-", "U": "..-", "V": "...-", "W": ".--", "X": "-..-", "Y": "-.--", "Z": "--.."}
+
+ZODIAC = [("March 25", "♈ Aries"), ("April 28", "♉ Taurus"), ("June 5", "♊ Gemini"), ("July 10", "♋ Cancer"),
+          ("August 8", "♌ Leo"), ("September 1", "♍ Virgo"), ("October 5", "♎ Libra"), ("November 10", "♏ Scorpio"),
+          ("December 10", "♐ Sagittarius"), ("January 5", "♑ Capricorn"), ("February 5", "♒ Aquarius"),
+          ("March 5", "♓ Pisces")]
+
+TRUEFALSE = [
+    ("The Great Wall of China is visible from the Moon with the naked eye.", False),
+    ("Adult humans have 206 bones.", True), ("Lightning never strikes the same place twice.", False),
+    ("A tomato is botanically a fruit.", True), ("Sharks are mammals.", False),
+    ("Water boils at 100°C at sea level.", True), ("The Sahara is the largest desert on Earth.", False),
+    ("Octopuses have three hearts.", True), ("Gold is denser than silver.", True), ("Spiders are insects.", False),
+    ("The Pacific is the largest ocean.", True), ("Mount Everest is in the Andes.", False),
+    ("Sound travels faster than light.", False), ("Bats are blind.", False), ("Honey can last for thousands of years.", True),
+    ("Venus is the closest planet to the Sun.", False), ("Python is a programming language.", True),
+    ("A group of crows is called a murder.", True), ("Humans only use 10% of their brains.", False),
+    ("Goldfish only remember things for 3 seconds.", False), ("The Earth orbits the Sun.", True),
+    ("Diamonds are made of carbon.", True),
+]
+
+ODD_GROUPS = {
+    "fruit": ["apple", "banana", "grape", "mango", "pear", "cherry", "peach"],
+    "animal": ["lion", "tiger", "wolf", "zebra", "eagle", "horse", "panda"],
+    "vehicle": ["car", "bus", "train", "plane", "bike", "truck", "boat"],
+    "color": ["red", "blue", "green", "yellow", "purple", "orange", "pink"],
+    "planet": ["mars", "venus", "earth", "saturn", "jupiter", "neptune"],
+    "instrument": ["piano", "guitar", "violin", "drum", "flute", "harp", "trumpet"],
+    "country": ["france", "japan", "brazil", "egypt", "canada", "india", "spain"],
+    "tool": ["hammer", "saw", "drill", "wrench", "pliers", "chisel"],
+    "sport": ["soccer", "tennis", "golf", "boxing", "rugby", "cricket", "hockey"],
+}
+
+SYNONYMS = [("happy", "joyful"), ("big", "large"), ("fast", "quick"), ("smart", "clever"), ("sad", "unhappy"),
+            ("begin", "start"), ("tiny", "small"), ("angry", "mad"), ("brave", "courageous"), ("rich", "wealthy"),
+            ("error", "mistake"), ("silent", "quiet"), ("strong", "powerful"), ("tired", "exhausted"),
+            ("hard", "difficult"), ("choose", "select"), ("huge", "enormous"), ("calm", "peaceful"),
+            ("shut", "close"), ("buy", "purchase")]
+ANTONYMS = [("hot", "cold"), ("up", "down"), ("happy", "sad"), ("fast", "slow"), ("light", "dark"), ("big", "small"),
+            ("open", "closed"), ("early", "late"), ("hard", "soft"), ("strong", "weak"), ("rich", "poor"),
+            ("full", "empty"), ("old", "new"), ("true", "false"), ("love", "hate"), ("day", "night"),
+            ("win", "lose"), ("push", "pull"), ("inside", "outside"), ("clean", "dirty")]
+
+SPELLING = [("necessary", ["neccessary", "necesary", "neccesary"]), ("definitely", ["definately", "definitly", "defanitely"]),
+            ("separate", ["seperate", "separete", "seprate"]), ("receive", ["recieve", "receeve", "receve"]),
+            ("embarrass", ["embarass", "embarrasss", "emberrass"]), ("occurrence", ["occurence", "ocurrence", "occurance"]),
+            ("accommodate", ["acommodate", "accomodate", "acommadate"]), ("rhythm", ["rythm", "rhythem", "rhytm"]),
+            ("calendar", ["calender", "calandar", "calander"]), ("friend", ["freind", "frend", "firend"]),
+            ("beautiful", ["beutiful", "beautifull", "buetiful"]), ("government", ["goverment", "govenment", "governmant"]),
+            ("restaurant", ["restarant", "resturant", "restaraunt"]), ("library", ["libary", "librery", "liberry"]),
+            ("believe", ["beleive", "belive", "beleave"]), ("tomorrow", ["tomorow", "tommorow", "tomorrw"]),
+            ("interesting", ["intresting", "interesing", "interresting"]), ("environment", ["enviroment", "environmant", "enviornment"]),
+            ("language", ["langauge", "languege", "langage"]), ("probably", ["probly", "probabley", "prbably"])]
+
+EMOJI_MOVIES = [("🦁👑", "The Lion King"), ("🧊👸", "Frozen"), ("🐠🔍", "Finding Nemo"), ("🕷🧑", "Spider-Man"),
+                ("🦇🧑", "Batman"), ("🚢🧊❤", "Titanic"), ("🧙💍", "The Lord of the Rings"), ("🤖❤🌱", "WALL-E"),
+                ("👻🚫", "Ghostbusters"), ("🦖🏝", "Jurassic Park"), ("⚡👓🧙", "Harry Potter"), ("🐀👨‍🍳", "Ratatouille"),
+                ("🏠🎈👴", "Up"), ("🤠🧸", "Toy Story"), ("🧞🪔", "Aladdin"), ("🦈🌊", "Jaws"),
+                ("👽📞🏠", "E.T."), ("🐼🥋", "Kung Fu Panda"), ("🍫🏭", "Charlie and the Chocolate Factory"),
+                ("🏴‍☠️🦜", "Pirates of the Caribbean")]
+
+CODING_Q = [
+    ("Which language runs natively in web browsers?", "JavaScript", ["Python", "C++", "Rust"]),
+    ("What does HTML stand for?", "HyperText Markup Language", ["High Text Machine Language", "Hyper Tool Multi Language", "Home Text Markup Language"]),
+    ("What does CPU stand for?", "Central Processing Unit", ["Computer Personal Unit", "Central Program Utility", "Core Processing Unit"]),
+    ("Which keyword defines a function in Python?", "def", ["func", "fn", "define"]),
+    ("Which symbol starts a comment in Python?", "#", ["//", "--", "/*"]),
+    ("What is Git used for?", "Version control", ["Image editing", "Web hosting", "Databases"]),
+    ("How many symbols does binary use?", "2", ["8", "10", "16"]),
+    ("What does RAM stand for?", "Random Access Memory", ["Read And Move", "Rapid Application Memory", "Run Aloud Memory"]),
+    ("SQL is used to…", "Query databases", ["Draw graphics", "Compress files", "Send emails"]),
+    ("What does API stand for?", "Application Programming Interface", ["Applied Program Internet", "Automated Process Integration", "Advanced Protocol Interface"]),
+    ("What does print(2 ** 3) show in Python?", "8", ["6", "5", "9"]),
+    ("Which data structure is first-in, first-out?", "Queue", ["Stack", "Tree", "Graph"]),
+    ("What does len('bot') return?", "3", ["2", "4", "1"]),
+    ("What does HTTP stand for?", "HyperText Transfer Protocol", ["High Transfer Text Process", "Hyper Terminal Tool Protocol", "Home Tool Transfer Protocol"]),
+    ("Which of these is a Python web framework?", "Django", ["Laravel", "Rails", "Spring"]),
+    ("discord.py is a library for making…", "Discord bots", ["Websites", "Game engines", "Spreadsheets"]),
+]
+
+CONTINENTS = [("Brazil", "South America"), ("Egypt", "Africa"), ("Japan", "Asia"), ("France", "Europe"), ("Canada", "North America"),
+              ("Australia", "Oceania"), ("India", "Asia"), ("Kenya", "Africa"), ("Peru", "South America"), ("Norway", "Europe"),
+              ("Mexico", "North America"), ("Thailand", "Asia"), ("Nigeria", "Africa"), ("Chile", "South America"),
+              ("Italy", "Europe"), ("New Zealand", "Oceania"), ("Vietnam", "Asia"), ("Argentina", "South America"),
+              ("Morocco", "Africa"), ("Cuba", "North America")]
+
+HISTORY_Q = [
+    ("In which year did World War II end?", "1945", ["1939", "1950", "1944"]),
+    ("Who was the first President of the USA?", "George Washington", ["Abraham Lincoln", "Thomas Jefferson", "John Adams"]),
+    ("Which empire built the Colosseum?", "Roman Empire", ["Greek Empire", "Ottoman Empire", "Persian Empire"]),
+    ("The Great Fire of London happened in…", "1666", ["1616", "1688", "1706"]),
+    ("Who sailed across the Atlantic to the Americas in 1492?", "Christopher Columbus", ["Vasco da Gama", "Marco Polo", "Ferdinand Magellan"]),
+    ("The Berlin Wall fell in…", "1989", ["1979", "1991", "1985"]),
+    ("Which civilization built Machu Picchu?", "Inca", ["Aztec", "Maya", "Olmec"]),
+    ("The French Revolution began in…", "1789", ["1776", "1804", "1815"]),
+    ("Who led India's non-violent independence movement?", "Mahatma Gandhi", ["Jawaharlal Nehru", "Subhas Chandra Bose", "Bhagat Singh"]),
+    ("Which ancient wonder stood in Egypt?", "Great Pyramid of Giza", ["Hanging Gardens of Babylon", "Colossus of Rhodes", "Temple of Artemis"]),
+    ("Who painted the Mona Lisa?", "Leonardo da Vinci", ["Michelangelo", "Raphael", "Vincent van Gogh"]),
+    ("India gained independence in…", "1947", ["1950", "1942", "1930"]),
+    ("Which ship sank on its maiden voyage in 1912?", "Titanic", ["Bismarck", "Mayflower", "Endeavour"]),
+    ("Who invented the telephone?", "Alexander Graham Bell", ["Thomas Edison", "Nikola Tesla", "Guglielmo Marconi"]),
+    ("The Industrial Revolution began in…", "Great Britain", ["France", "Germany", "Russia"]),
+    ("Humans first landed on the Moon in…", "1969", ["1959", "1972", "1965"]),
+]
+
+SCIENCE_Q = [
+    ("What gas do plants absorb from the air?", "Carbon dioxide", ["Oxygen", "Nitrogen", "Hydrogen"]),
+    ("What is the chemical formula of water?", "H₂O", ["CO₂", "O₂", "HO"]),
+    ("How many bones does an adult human have?", "206", ["198", "212", "300"]),
+    ("Hardest natural substance?", "Diamond", ["Gold", "Quartz", "Iron"]),
+    ("The powerhouse of the cell is the…", "Mitochondria", ["Nucleus", "Ribosome", "Chloroplast"]),
+    ("Which blood cells carry oxygen?", "Red blood cells", ["White blood cells", "Platelets", "Plasma"]),
+    ("Boiling point of water in °C?", "100", ["90", "110", "212"]),
+    ("Which organ pumps blood around the body?", "Heart", ["Liver", "Lungs", "Kidney"]),
+    ("Largest organ of the human body?", "Skin", ["Liver", "Heart", "Brain"]),
+    ("A dolphin is a…", "Mammal", ["Fish", "Reptile", "Amphibian"]),
+    ("Which force pulls objects toward Earth?", "Gravity", ["Friction", "Magnetism", "Tension"]),
+    ("Freezing point of water in °F?", "32", ["0", "12", "100"]),
+    ("Which vitamin do we make from sunlight?", "Vitamin D", ["Vitamin C", "Vitamin A", "Vitamin B12"]),
+    ("Closest star to Earth?", "The Sun", ["Proxima Centauri", "Sirius", "Polaris"]),
+    ("Sound cannot travel through…", "A vacuum", ["Water", "Steel", "Air"]),
+    ("Which metal is liquid at room temperature?", "Mercury", ["Iron", "Lead", "Copper"]),
+]
+
+CURRENCIES = [("India", "Rupee"), ("United States", "Dollar"), ("Japan", "Yen"), ("United Kingdom", "Pound"),
+              ("Germany", "Euro"), ("Russia", "Ruble"), ("China", "Yuan"), ("Mexico", "Peso"), ("Brazil", "Real"),
+              ("South Korea", "Won"), ("Turkey", "Lira"), ("Switzerland", "Franc"), ("Sweden", "Krona"),
+              ("South Africa", "Rand"), ("Thailand", "Baht"), ("Saudi Arabia", "Riyal"), ("Poland", "Zloty"),
+              ("Vietnam", "Dong"), ("Indonesia", "Rupiah"), ("Nigeria", "Naira")]
+
+HELLOS = [("Bonjour", "French"), ("Hola", "Spanish"), ("Ciao", "Italian"), ("Hallo", "German"), ("Konnichiwa", "Japanese"),
+          ("Namaste", "Hindi"), ("Annyeong", "Korean"), ("Olá", "Portuguese"), ("Privet", "Russian"), ("Merhaba", "Turkish"),
+          ("Marhaba", "Arabic"), ("Ni hao", "Chinese"), ("Hej", "Swedish"), ("Sawubona", "Zulu"), ("Jambo", "Swahili"),
+          ("Sawasdee", "Thai")]
+
+
+# ---------------------------------------------------------------- quiz generators
+def _roman(n: int) -> str:
+    out = ""
+    for v, s in ((100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")):
+        while n >= v:
+            out, n = out + s, n - v
+    return out
+
+
+def gen_roman():
+    n = random.randint(4, 99)
+    return f"What number is **{_roman(n)}**?", str(n), _near(n)
+
+
+def gen_binary():
+    n = random.randint(3, 63)
+    return f"Binary `{bin(n)[2:]}` equals what in decimal?", str(n), _near(n)
+
+
+def gen_hex():
+    n = random.randint(16, 255)
+    return f"Hex `0x{n:X}` equals what in decimal?", str(n), _near(n)
+
+
+def gen_morse():
+    k = random.choice(list(MORSE))
+    return f"Which letter is `{MORSE[k]}` in Morse code?", k, random.sample([x for x in MORSE if x != k], 3)
+
+
+def gen_truefalse():
+    s, v = random.choice(TRUEFALSE)
+    return f"True or false?\n**{s}**", ("True" if v else "False"), ["False" if v else "True"]
+
+
+def gen_odd():
+    a, b = random.sample(list(ODD_GROUPS), 2)
+    three, odd = random.sample(ODD_GROUPS[a], 3), random.choice(ODD_GROUPS[b])
+    return "Which one does **not** belong?", odd.title(), [x.title() for x in three]
+
+
+def gen_pattern():
+    kind = random.choice(("add", "mul", "sq", "fib", "alt"))
+    if kind == "add":
+        s, d = random.randint(1, 20), random.randint(2, 9)
+        seq = [s + d * k for k in range(6)]
+    elif kind == "mul":
+        s, m = random.randint(1, 4), random.choice((2, 3))
+        seq = [s * m ** k for k in range(6)]
+    elif kind == "sq":
+        s = random.randint(1, 6)
+        seq = [(s + k) ** 2 for k in range(6)]
+    elif kind == "fib":
+        a, b = random.randint(1, 5), random.randint(1, 5)
+        seq = [a, b]
+        while len(seq) < 6:
+            seq.append(seq[-1] + seq[-2])
+    else:
+        s = random.randint(1, 9)
+        seq = [s, s + 2, s + 3, s + 5, s + 6, s + 8]  # +2, +1, +2, +1 …
+    ans = seq[5]
+    return f"What comes next?\n**{', '.join(map(str, seq[:5]))}, ?**", str(ans), _near(ans)
+
+
+def gen_mathquiz():
+    op = random.choice("+-*/")
+    if op == "+":
+        a, b = random.randint(20, 99), random.randint(20, 99)
+        ans, txt = a + b, f"{a} + {b}"
+    elif op == "-":
+        a, b = random.randint(50, 150), random.randint(10, 49)
+        ans, txt = a - b, f"{a} − {b}"
+    elif op == "*":
+        a, b = random.randint(6, 15), random.randint(4, 12)
+        ans, txt = a * b, f"{a} × {b}"
+    else:
+        b = random.randint(3, 12)
+        ans = random.randint(4, 15)
+        txt = f"{b * ans} ÷ {b}"
+    return f"**{txt}** = ?", str(ans), _near(ans)
+
+
+def gen_spelling():
+    word, wrongs = random.choice(SPELLING)
+    return "Which spelling is **correct**?", word, wrongs
+
+
+def gen_movie():
+    e, t = random.choice(EMOJI_MOVIES)
+    others = [x[1] for x in EMOJI_MOVIES if x[1] != t]
+    return f"Which movie is this?\n# {e}", t, random.sample(others, 3)
+
+
+_reg_quiz("capitals", "🏙 CAPITALS", "Name the capital city (5 questions)", dict_gen(CAPITALS, "What is the capital of **{}**?"), ("capital",))
+_reg_quiz("flags", "🚩 FLAGS", "Which country has this flag?", dict_gen(FLAGS, "Which country is this?\n# {}"))
+_reg_quiz("animalsound", "🐮 ANIMAL SOUNDS", "What sound does the animal make?", dict_gen(ANIMAL_SOUNDS, "What sound does {} make?"), ("sounds",))
+_reg_quiz("whatanimal", "🦊 NAME THE ANIMAL", "Name the animal from its emoji", dict_gen(ANIMALS, "Which animal is this?\n# {}"), ("animals",))
+_reg_quiz("space", "🪐 SPACE QUIZ", "Planets, stars and space trivia", list_gen(SPACE_Q))
+_reg_quiz("elements", "⚗ ELEMENTS", "Which element has this chemical symbol?", dict_gen(ELEMENTS, "Which element has the symbol **{}**?"), ("periodic",))
+_reg_quiz("roman", "🏛 ROMAN NUMERALS", "Read the Roman numeral", gen_roman, ("romannumerals",))
+_reg_quiz("binary", "💾 BINARY", "Convert binary to decimal", gen_binary, ("bin",))
+_reg_quiz("hexquiz", "🔣 HEX", "Convert hex to decimal", gen_hex, ("hex",))
+_reg_quiz("morse", "📡 MORSE", "Decode Morse code letters", gen_morse)
+_reg_quiz("zodiac", "🔮 ZODIAC", "Which star sign matches the birthday?", dict_gen(ZODIAC, "Which star sign is someone born on **{}**?"), ("starsign",))
+_reg_quiz("truefalse", "✅ TRUE OR FALSE", "True or false facts", gen_truefalse, ("tf",), rounds=6)
+_reg_quiz("oddone", "🧩 ODD ONE OUT", "Spot the one that does not belong", gen_odd, ("odd",))
+_reg_quiz("pattern", "🔢 PATTERN", "Find the next number in the pattern", gen_pattern, ("sequence",))
+_reg_quiz("synonym", "📖 SYNONYMS", "Pick the word with the same meaning", dict_gen(SYNONYMS, "Which word means the same as **{}**?"), ("syn",))
+_reg_quiz("antonym", "🔄 ANTONYMS", "Pick the opposite word", dict_gen(ANTONYMS, "What is the opposite of **{}**?"), ("opposite",))
+_reg_quiz("spelling", "✍ SPELLING BEE", "Pick the correct spelling", gen_spelling, ("spell",))
+_reg_quiz("emojimovie", "🎬 EMOJI MOVIES", "Guess the movie from emojis", gen_movie, ("movie",))
+_reg_quiz("coding", "💻 CODING QUIZ", "Programming and tech trivia", list_gen(CODING_Q), ("tech",))
+_reg_quiz("continent", "🌍 CONTINENTS", "Which continent is the country in?", dict_gen(CONTINENTS, "Which continent is **{}** in?"))
+_reg_quiz("mathquiz", "➗ MATH QUIZ", "Quick maths with 4 choices", gen_mathquiz, ("mq",))
+_reg_quiz("historyquiz", "📜 HISTORY", "History trivia", list_gen(HISTORY_Q), ("hq",))
+_reg_quiz("science", "🔬 SCIENCE", "Science trivia", list_gen(SCIENCE_Q), ("sci",))
+_reg_quiz("currency", "💱 CURRENCIES", "Which currency does the country use?", dict_gen(CURRENCIES, "What currency does **{}** use?"), ("money",))
+_reg_quiz("hello", "👋 HELLO WORLD", "Which language is this greeting?", dict_gen(HELLOS, "Which language says **{}**?"), ("greeting",))
+
+
+# ================================================================ TYPE RACES (16) · first to type it wins
+def _reg_race(name, title, desc, gen, secs=25, aliases=()):
+    """gen() -> (big prompt text, accepted answers (list of str), intro line)."""
+    @arcade(name, desc, "type", aliases)
+    async def _cmd(ctx):
+        prompt, answers, intro = gen()
+        ok = {_plain(str(a)) for a in answers}
+        m, t = await _race(ctx, title, prompt, lambda s: _plain(s) in ok, secs, intro)
+        if m == "busy":
+            return
+        if m is None:
+            return await ctx.send(f"⌛ Nobody got it. The answer was **{answers[0]}**.")
+        await ctx.send(f"🏆 {m.author.mention} got **{answers[0]}** in **{t:.1f}s**!")
+
+
+RACE_WORDS = ["rocket", "planet", "garden", "monkey", "guitar", "window", "castle", "pirate", "dragon", "silver",
+              "bridge", "forest", "orange", "pencil", "turtle", "wizard", "magnet", "violin", "jungle", "puzzle",
+              "thunder", "diamond", "kitchen", "journey", "mystery", "network", "library", "freedom"]
+RACE_ANIMALS = ["elephant", "giraffe", "penguin", "dolphin", "kangaroo", "octopus", "crocodile", "flamingo",
+                "hedgehog", "squirrel", "leopard", "buffalo", "gorilla", "peacock", "lobster", "panther"]
+ACRONYM_WORDS = ["Super", "Happy", "Brave", "Quick", "Mighty", "Rapid", "Silent", "Golden", "Dancing", "Flying",
+                 "Cosmic", "Lucky", "Wild", "Frozen", "Electric", "Crazy", "Tiny", "Giant", "Clever", "Fierce"]
+
+
+def g_reverse():
+    w = random.choice(RACE_WORDS)
+    return f"# {w.upper()}", [w[::-1]], "Type it **backwards**!"
+
+
+def g_retype():
+    s = "".join(random.choices("abcdefghjkmnpqrstuvwxyz23456789", k=6))
+    return f"# `{s.upper()}`", [s], "Type the code (any case)!"
+
+
+def g_missing():
+    w = random.choice(RACE_WORDS)
+    k = random.randrange(len(w))
+    return f"# {w[:k].upper()}**_**{w[k + 1:].upper()}", [w[k]], "Which letter is missing? Type just the letter!"
+
+
+def g_vowels():
+    w = " ".join(random.sample(RACE_WORDS, 3))
+    return f"# {w.upper()}", [str(sum(c in "aeiou" for c in w))], "How many **vowels** (A E I O U)? Type the number!"
+
+
+def g_nextletter():
+    k = random.randint(0, 24)
+    return f"# {chr(65 + k)}", [chr(97 + k + 1)], "Which letter comes **right after** this one?"
+
+
+def g_sum():
+    nums = [random.randint(3, 40) for _ in range(random.randint(4, 5))]
+    return "# " + " + ".join(map(str, nums)), [str(sum(nums))], "Add them up!"
+
+
+def g_acronym():
+    ws = random.sample(ACRONYM_WORDS, 4)
+    return f"# {' '.join(ws)}", ["".join(w[0] for w in ws).lower()], "Type the **first letters** of the words, joined together!"
+
+
+def g_alpha():
+    letters = random.sample("abcdefghijklmnopqrstuvwxyz", 5)
+    return f"# {' '.join(letters).upper()}", ["".join(sorted(letters))], "Put the letters in **alphabetical order** (no spaces)!"
+
+
+def g_longest():
+    ws = random.sample(RACE_WORDS + RACE_ANIMALS, 4)
+    while len({len(w) for w in ws}) < 4:
+        ws = random.sample(RACE_WORDS + RACE_ANIMALS, 4)
+    return f"# {'  ·  '.join(ws)}", [max(ws, key=len)], "Type the **longest** word!"
+
+
+def g_capital():
+    c, cap = random.choice(CAPITALS)
+    return f"# {c}", [cap], "Type the **capital city**!"
+
+
+def g_flag():
+    f, n = random.choice(FLAGS)
+    return f"# {f}", [n], "Type the **country** name!"
+
+
+def g_element():
+    s, n = random.choice(ELEMENTS)
+    return f"# {n}", [s], "Type the **chemical symbol**!"
+
+
+def g_animal():
+    w = random.choice(RACE_ANIMALS)
+    letters = list(w)
+    while "".join(letters) == w:
+        random.shuffle(letters)
+    return f"# {' '.join(letters).upper()}", [w], "Unscramble the **animal**!"
+
+
+def g_countemoji():
+    target = random.choice(["🍎", "⭐", "🔥", "🐱"])
+    pool = [target, "🍋", "🍇", "💎", "🌙", "⚡"]
+    cells = [random.choice(pool) for _ in range(20)]
+    n = cells.count(target)
+    rows = [" ".join(cells[i:i + 5]) for i in range(0, 20, 5)]
+    return "\n".join(rows), [str(n)], f"How many {target} are there? Type the number!"
+
+
+def g_roman():
+    n = random.randint(4, 99)
+    return f"# {_roman(n)}", [str(n)], "Type the Roman numeral as a **number**!"
+
+
+def g_binary():
+    n = random.randint(5, 63)
+    return f"# `{bin(n)[2:]}`", [str(n)], "Type this binary number in **decimal**!"
+
+
+for _n, _t, _d, _g, _s in [
+    ("reverse", "🔁 REVERSE", "Type the word backwards", g_reverse, 25),
+    ("retype", "🔐 CODE CRACK", "Retype the random code", g_retype, 25),
+    ("missing", "❓ MISSING LETTER", "Find the missing letter", g_missing, 20),
+    ("vowels", "🅰 VOWEL COUNT", "Count the vowels", g_vowels, 25),
+    ("nextletter", "🔤 NEXT LETTER", "Type the next letter of the alphabet", g_nextletter, 15),
+    ("sumrace", "➕ SUM RACE", "Add the numbers first", g_sum, 25),
+    ("acronym", "🔡 ACRONYM", "Type the first letters of the words", g_acronym, 25),
+    ("alpha", "🔠 ALPHABETISE", "Sort the letters A-Z", g_alpha, 25),
+    ("longest", "📏 LONGEST WORD", "Type the longest word", g_longest, 20),
+    ("capitalrace", "🏙 CAPITAL RACE", "Type the capital city first", g_capital, 25),
+    ("flagrace", "🚩 FLAG RACE", "Type the country of the flag", g_flag, 25),
+    ("elementrace", "⚗ ELEMENT RACE", "Type the chemical symbol", g_element, 20),
+    ("animalrace", "🐾 ANIMAL SCRAMBLE", "Unscramble the animal", g_animal, 30),
+    ("countemoji", "🔢 EMOJI COUNT", "Count the emoji first", g_countemoji, 25),
+    ("romanrace", "🏛 ROMAN RACE", "Convert the Roman numeral", g_roman, 25),
+    ("binaryrace", "💾 BINARY RACE", "Convert binary to decimal", g_binary, 30),
+]:
+    _reg_race(_n, _t, _d, _g, _s)
+
+
+# ================================================================ LUCK (10) · instant games
+@arcade("dice", "Roll a six-sided die (dice 20 for a d20)", "luck", ("roll",), "[sides]")
+async def dice_cmd(ctx, sides: int = 6):
+    sides = max(2, min(sides, 1000))
+    msg = await ctx.send(embed=gem("🎲 DICE", "Rolling…"))
+    for _ in range(2):
+        await asyncio.sleep(0.5)
+        await msg.edit(embed=gem("🎲 DICE", f"Rolling… **{random.randint(1, sides)}**"))
+    r = random.randint(1, sides)
+    note = " 🔥 **MAX ROLL!**" if r == sides and sides > 2 else " 💀 Critical fail." if r == 1 and sides > 2 else ""
+    await msg.edit(embed=gem("🎲 DICE", f"You rolled a **{r}** (d{sides}){note}"))
+
+
+@arcade("snakeeyes", "Roll two dice, hit doubles to win", "luck", ("2dice",))
+async def snake_cmd(ctx):
+    a, b = random.randint(1, 6), random.randint(1, 6)
+    res = "🐍 **SNAKE EYES!** Legendary!" if a == b == 1 else "🎉 **Doubles!**" if a == b else "💨 No doubles."
+    await ctx.send(embed=gem("🎲🎲 SNAKE EYES", f"{a} + {b} = **{a + b}**\n\n{res}"))
+
+
+CARD_RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
+CARD_SUITS = ["♠️", "♥️", "♦️", "♣️"]
+
+
+@arcade("card", "Draw a random playing card", "luck", ("drawcard",))
+async def card_cmd(ctx):
+    r, s = random.choice(CARD_RANKS), random.choice(CARD_SUITS)
+    extra = "\n🃏 **Ace!**" if r == "A" else "\n👑 **Royalty!**" if r in "JQK" else ""
+    await ctx.send(embed=gem("🃏 CARD DRAW", f"# {r}{s}{extra}"))
+
+
+@arcade("lottery", "Pick 3 numbers 1-20 and match the draw", "luck", ("lotto",), "[n1 n2 n3]")
+async def lottery_cmd(ctx, *picks: int):
+    mine = sorted(set(p for p in picks if 1 <= p <= 20))[:3]
+    while len(mine) < 3:
+        k = random.randint(1, 20)
+        if k not in mine:
+            mine.append(k)
+    draw = random.sample(range(1, 21), 3)
+    hit = len(set(mine) & set(draw))
+    res = ["💨 No matches.", "🙂 One match!", "😮 Two matches! Big win!", "💰 **JACKPOT!** All three!"][hit]
+    await ctx.send(embed=gem("🎟 LOTTERY", f"Your numbers: **{' · '.join(map(str, sorted(mine)))}**\n"
+                                           f"Draw: **{' · '.join(map(str, sorted(draw)))}**\n\n{res}"))
+
+
+@arcade("scratch", "Scratch card: reveal 9 spots, match 3 to win", "luck", ("scratchcard",))
+async def scratch_cmd(ctx):
+    syms = ["🍒", "🍋", "🔔", "💎", "7️⃣", "⭐"]
+    cells = [random.choice(syms) for _ in range(9)]
+    best = max(set(cells), key=cells.count)
+    n = cells.count(best)
+    grid = "\n".join(" ".join(f"||{c}||" for c in cells[i:i + 3]) for i in range(0, 9, 3))
+    res = f"🏆 **{n}× {best}** — you win!" if n >= 3 else "💨 No triple. Try again!"
+    await ctx.send(embed=gem("🪙 SCRATCH CARD", f"Tap the spoilers!\n\n{grid}", res))
+
+
+WHEEL = [("💀 Bankrupt", 1), ("💰 100 coins", 3), ("💰 250 coins", 2), ("💎 Jackpot 1000", 1),
+         ("🎁 Mystery gift", 2), ("🔁 Spin again", 2), ("🍀 Lucky charm", 2), ("😅 Nothing", 3)]
+
+
+@arcade("wheel", "Spin the wheel of fortune", "luck", ("spin", "fortunewheel"))
+async def wheel_cmd(ctx):
+    names = [w for w, k in WHEEL for _ in range(k)]
+    msg = await ctx.send(embed=gem("🎡 WHEEL OF FORTUNE", "Spinning…"))
+    for _ in range(4):
+        await asyncio.sleep(0.6)
+        await msg.edit(embed=gem("🎡 WHEEL OF FORTUNE", f"▸ {random.choice(names)}"))
+    await msg.edit(embed=gem("🎡 WHEEL OF FORTUNE", f"It stopped on…\n# {random.choice(names)}"))
+
+
+FORTUNES = ["A pleasant surprise is waiting for you.", "Big things start with small steps.", "Today, luck is on your side.",
+            "Someone is thinking of you right now.", "Your next idea will be a great one.", "Patience brings the best rewards.",
+            "A new door is about to open.", "You will soon meet an old friend.", "Take the chance, you won't regret it.",
+            "Adventure is closer than you think.", "A bug you fix today saves a night of sleep.", "Your hard work is about to pay off."]
+
+
+@arcade("fortune", "Crack open a fortune cookie", "luck", ("cookie",))
+async def fortune_cmd(ctx):
+    await ctx.send(embed=gem("🥠 FORTUNE COOKIE", f"*{random.choice(FORTUNES)}*\n\nLucky numbers: **{' · '.join(str(n) for n in sorted(random.sample(range(1, 60), 5)))}**"))
+
+
+@arcade("pick", "Let fate choose between options", "luck", ("choose",), "a, b, c")
+async def pick_cmd(ctx, *, options: str):
+    opts = [o.strip() for o in re.split(r",|\bor\b|\|", options) if o.strip()]
+    if len(opts) < 2:
+        return await ctx.send("❌ Give me at least two options, e.g. `pick pizza, burgers, tacos`.")
+    await ctx.send(embed=gem("🎯 FATE HAS SPOKEN", f"Options: {' · '.join(o[:40] for o in opts[:10])}\n\nI choose **{random.choice(opts[:10])[:80]}**"))
+
+
+@arcade("luckmeter", "How lucky are you today?", "luck", ("luck",), "[@user]")
+async def luck_cmd(ctx, member: Optional[discord.Member] = None):
+    member = member or ctx.author
+    pct = random.Random(f"{member.id}{time.strftime('%Y%j')}").randint(0, 100)
+    bar = "▰" * (pct // 10) + "▱" * (10 - pct // 10)
+    tag = "🍀 Insanely lucky" if pct >= 90 else "😎 Lucky" if pct >= 60 else "🙂 Average" if pct >= 30 else "😬 Careful today"
+    await ctx.send(embed=gem("🍀 LUCK METER", f"**{member.display_name}**\n`{bar}` **{pct}%**\n{tag}", "Resets every day"))
+
+
+ROULETTE_RED = {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
+
+
+@arcade("roulette", "Bet on red, black, green or a number 0-36", "luck", (), "<red|black|green|0-36>")
+async def roulette_cmd(ctx, bet: str = "red"):
+    n = random.randint(0, 36)
+    col = "green" if n == 0 else "red" if n in ROULETTE_RED else "black"
+    icon = {"green": "🟢", "red": "🔴", "black": "⚫"}[col]
+    b = bet.lower()
+    if b.isdigit():
+        won = int(b) == n
+    else:
+        won = b == col
+    await ctx.send(embed=gem("🎡 ROULETTE", f"The ball landed on {icon} **{n}**\nYour bet: **{bet}**\n\n"
+                                            + ("🎉 **You win!**" if won else "💨 You lose.")))
+
+
+# ================================================================ SKILL (10) · solo button games
+def _card_val(c):
+    return c
+
+
+class HighLowView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=90)
+        self.cur, self.streak = random.randint(2, 12), 0
+        self.add_item(GameButton("hi", label="Higher", emoji="⬆️"))
+        self.add_item(GameButton("lo", label="Lower", emoji="⬇️"))
+
+    def embed(self, note="Will the next card be higher or lower? (1-13)"):
+        return gem("🃏 HIGHER OR LOWER", f"# {self.cur}\n{note}", f"Streak: {self.streak} · reach 10 to win")
+
+    async def on_pick(self, i, button):
+        nxt = random.randint(1, 13)
+        old, self.cur = self.cur, nxt
+        if nxt == old:
+            return await i.response.edit_message(embed=self.embed(f"🤝 Same card ({old})! Safe, keep going."), view=self)
+        if (nxt > old) == (button.value == "hi"):
+            self.streak += 1
+            if self.streak >= 10:
+                self.lock(); self.stop()
+                return await i.response.edit_message(embed=self.embed("🏆 **10 in a row! You win!**"), view=self)
+            return await i.response.edit_message(embed=self.embed(f"✅ It was **{nxt}**. Nice!"), view=self)
+        self.lock(); self.stop()
+        await i.response.edit_message(embed=self.embed(f"❌ It was **{nxt}**. Game over with a streak of **{self.streak}**."), view=self)
+
+
+@arcade("highlow", "Higher or lower: build a streak of 10", "skill", ("hl",))
+async def highlow_cmd(ctx):
+    v = HighLowView(ctx.author)
+    v.message = await ctx.send(embed=v.embed(), view=v)
+
+
+class WhackCell(discord.ui.Button):
+    def __init__(self, idx):
+        super().__init__(style=discord.ButtonStyle.secondary, label="\u200b", row=idx // 3)
+        self.idx = idx
+
+    async def callback(self, i):
+        await self.view.hit(i, self.idx)
+
+
+class WhackView(SoloView):
+    def __init__(self, user, total=12):
+        super().__init__(user, timeout=90)
+        self.total, self.n, self.score, self.mole = total, 0, 0, random.randrange(9)
+        self.t0 = time.monotonic()
+        for k in range(9):
+            self.add_item(WhackCell(k))
+        self.paint()
+
+    def paint(self):
+        for c in self.children:
+            c.emoji, c.label = ("🐹", None) if c.idx == self.mole else (None, "\u200b")
+            c.style = discord.ButtonStyle.success if c.idx == self.mole else discord.ButtonStyle.secondary
+
+    def embed(self, done=False):
+        t = time.monotonic() - self.t0
+        txt = f"Hit the 🐹!  **{self.score}/{self.n}** hit" if not done else f"🏁 Score **{self.score}/{self.total}** in **{t:.1f}s**"
+        return gem("🔨 WHACK-A-MOLE", txt, f"Mole {min(self.n + 1, self.total)}/{self.total}")
+
+    async def hit(self, i, idx):
+        self.n += 1
+        if idx == self.mole:
+            self.score += 1
+        if self.n >= self.total:
+            self.lock(); self.stop()
+            return await i.response.edit_message(embed=self.embed(True), view=self)
+        self.mole = random.randrange(9)
+        self.paint()
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+
+@arcade("whack", "Whack 12 moles as fast as you can", "skill", ("mole",))
+async def whack_cmd(ctx):
+    v = WhackView(ctx.author)
+    v.message = await ctx.send(embed=v.embed(), view=v)
+
+
+class ReflexView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=30)
+        self.armed, self.t0, self.task = False, 0.0, None
+        self.btn = GameButton("go", label="Wait for green…", emoji="🔴")
+        self.add_item(self.btn)
+
+    async def arm(self):
+        await asyncio.sleep(random.uniform(2.0, 5.5))
+        self.armed, self.t0 = True, time.monotonic()
+        self.btn.label, self.btn.emoji, self.btn.style = "NOW!", "🟢", discord.ButtonStyle.success
+        try:
+            await self.message.edit(view=self)
+        except discord.HTTPException:
+            pass
+
+    async def on_pick(self, i, button):
+        self.lock(); self.stop()
+        if self.task:
+            self.task.cancel()
+        if not self.armed:
+            return await i.response.edit_message(embed=gem("⚡ REFLEX TEST", "💥 Too early! Wait for green."), view=self)
+        ms = (time.monotonic() - self.t0) * 1000
+        grade = "🚀 Superhuman" if ms < 250 else "⚡ Lightning" if ms < 350 else "🙂 Solid" if ms < 500 else "🐢 Slowpoke"
+        await i.response.edit_message(embed=gem("⚡ REFLEX TEST", f"Reaction time: **{ms:.0f} ms**\n{grade}\n\n*(network lag is included)*"), view=self)
+
+
+@arcade("reflex", "Reaction test: tap when it turns green", "skill", ("reaction",))
+async def reflex_cmd(ctx):
+    v = ReflexView(ctx.author)
+    v.message = await ctx.send(embed=gem("⚡ REFLEX TEST", "Tap the button the instant it turns **green**.\nTap early and you fail!"), view=v)
+    v.task = asyncio.create_task(v.arm())
+
+
+class DoorsView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=90)
+        self.prize, self.pick, self.opened, self.stage = random.randrange(3), None, None, 0
+        for k in range(3):
+            self.add_item(GameButton(k, label=f"Door {k + 1}", emoji="🚪"))
+
+    def embed(self, note):
+        return gem("🚪 THREE DOORS", note, "Behind one door is 🚗, behind the others 🐐")
+
+    async def on_pick(self, i, button):
+        if self.stage == 0:
+            self.pick = button.value
+            self.opened = random.choice([d for d in range(3) if d not in (self.pick, self.prize)])
+            for c in self.children:
+                if c.value == self.opened:
+                    c.disabled, c.emoji, c.style = True, "🐐", discord.ButtonStyle.danger
+                if c.value == self.pick:
+                    c.style = discord.ButtonStyle.primary
+            self.stage = 1
+            return await i.response.edit_message(embed=self.embed(
+                f"You chose **Door {self.pick + 1}**. I open **Door {self.opened + 1}**: a 🐐!\nStay, or switch to the other door?"), view=self)
+        final = button.value
+        for c in self.children:
+            c.disabled = True
+            c.emoji = "🚗" if c.value == self.prize else "🐐"
+            c.style = discord.ButtonStyle.success if c.value == self.prize else discord.ButtonStyle.danger
+        self.stop()
+        res = "🏆 **You won the car!**" if final == self.prize else "🐐 A goat. Better luck next time!"
+        await i.response.edit_message(embed=self.embed(f"You picked **Door {final + 1}**.\n\n{res}\n*(Switching wins 2/3 of the time!)*"), view=self)
+
+    def switch_stage(self):
+        pass
+
+
+@arcade("doors", "Three doors (Monty Hall): stay or switch?", "skill", ("montyhall",))
+async def doors_cmd(ctx):
+    v = DoorsView(ctx.author)
+    v.message = await ctx.send(embed=v.embed("Pick a door."), view=v)
+
+
+class CupsView(SoloView):
+    def __init__(self, user, ball):
+        super().__init__(user, timeout=60)
+        self.ball = ball
+        for k in range(3):
+            self.add_item(GameButton(k, label=f"Cup {k + 1}", emoji="🥤"))
+
+    async def on_pick(self, i, button):
+        for c in self.children:
+            c.disabled = True
+            if c.value == self.ball:
+                c.emoji, c.style = "⚽", discord.ButtonStyle.success
+        self.stop()
+        res = "🏆 **You found it!**" if button.value == self.ball else f"❌ It was under **Cup {self.ball + 1}**."
+        await i.response.edit_message(embed=gem("🥤 SHELL GAME", res), view=self)
+
+
+@arcade("cups", "Shell game: follow the ball", "skill", ("shell",))
+async def cups_cmd(ctx):
+    pos = random.randrange(3)  # where the ball is
+    msg = await ctx.send(embed=gem("🥤 SHELL GAME", "The ball ⚽ is under **Cup " + str(pos + 1) + "**. Watch closely…"))
+    await asyncio.sleep(1.5)
+    for _ in range(5):
+        a, b = random.sample(range(3), 2)
+        if pos == a:
+            pos = b
+        elif pos == b:
+            pos = a
+        await msg.edit(embed=gem("🥤 SHELL GAME", f"🔀 Cup **{a + 1}** ↔ Cup **{b + 1}**"))
+        await asyncio.sleep(0.9)
+    v = CupsView(ctx.author, pos)
+    v.message = msg
+    await msg.edit(embed=gem("🥤 SHELL GAME", "Where is the ball now?"), view=v)
+
+
+class TreasureCell(discord.ui.Button):
+    def __init__(self, idx):
+        super().__init__(style=discord.ButtonStyle.secondary, label="\u200b", row=idx // 5)
+        self.idx = idx
+
+    async def callback(self, i):
+        await self.view.dig(i, self)
+
+
+class TreasureView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=120)
+        self.spot, self.digs = random.randrange(25), 6
+        for k in range(25):
+            self.add_item(TreasureCell(k))
+
+    def embed(self, note):
+        return gem("🏴‍☠️ TREASURE HUNT", note, f"Digs left: {self.digs}")
+
+    async def dig(self, i, cell):
+        self.digs -= 1
+        cell.disabled = True
+        if cell.idx == self.spot:
+            cell.emoji, cell.style = "💎", discord.ButtonStyle.success
+            self.lock(); self.stop()
+            return await i.response.edit_message(embed=self.embed("🏆 **You found the treasure!**"), view=self)
+        d = abs(cell.idx // 5 - self.spot // 5) + abs(cell.idx % 5 - self.spot % 5)
+        hint, style = (("🔥", discord.ButtonStyle.danger) if d <= 1 else ("🟠", discord.ButtonStyle.primary) if d <= 3 else ("🧊", discord.ButtonStyle.secondary))
+        cell.emoji, cell.style = hint, style
+        if self.digs <= 0:
+            self.lock(); self.stop()
+            for c in self.children:
+                if c.idx == self.spot:
+                    c.emoji = "💎"
+            return await i.response.edit_message(embed=self.embed("💀 Out of digs. The treasure was 💎."), view=self)
+        await i.response.edit_message(embed=self.embed(f"{hint} " + ("Burning hot!" if d <= 1 else "Warm…" if d <= 3 else "Cold.")), view=self)
+
+
+@arcade("treasure", "Dig for treasure with hot/cold hints", "skill", ("dig",))
+async def treasure_cmd(ctx):
+    v = TreasureView(ctx.author)
+    v.message = await ctx.send(embed=v.embed("Dig a spot! 🔥 hot · 🟠 warm · 🧊 cold"), view=v)
+
+
+ODD_PAIRS = [("😀", "😃"), ("🌕", "🌝"), ("🔵", "🟦"), ("🍎", "🍅"), ("🐶", "🐕"), ("⭐", "🌟"), ("❤️", "🧡"), ("🕐", "🕑")]
+
+
+class OddEmojiView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=90)
+        self.round, self.score = 0, 0
+        self.next_round()
+
+    def next_round(self):
+        self.clear_items()
+        self.round += 1
+        a, b = random.choice(ODD_PAIRS)
+        if random.random() < 0.5:
+            a, b = b, a
+        self.odd = random.randrange(20)
+        for k in range(20):
+            self.add_item(GameButton(k, emoji=b if k == self.odd else a, row=k // 5))
+
+    def embed(self, note="Tap the emoji that is different!"):
+        return gem("🔍 ODD EMOJI", note, f"Round {self.round}/5 · score {self.score}")
+
+    async def on_pick(self, i, button):
+        ok = button.value == self.odd
+        self.score += ok
+        if self.round >= 5:
+            self.lock(); self.stop()
+            return await i.response.edit_message(embed=gem("🔍 ODD EMOJI", f"🏁 You found **{self.score}/5**!"), view=self)
+        self.next_round()
+        await i.response.edit_message(embed=self.embed(("✅ Correct! " if ok else "❌ Missed! ") + "Next one…"), view=self)
+
+
+@arcade("oddemoji", "Find the different emoji in the grid", "skill", ("spotdiff",))
+async def oddemoji_cmd(ctx):
+    v = OddEmojiView(ctx.author)
+    v.message = await ctx.send(embed=v.embed(), view=v)
+
+
+class LadderView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=90)
+        self.rung = 0
+        self.safe = random.randrange(2)
+        self.add_item(GameButton(0, label="Left", emoji="⬅️"))
+        self.add_item(GameButton(1, label="Right", emoji="➡️"))
+
+    def embed(self, note):
+        return gem("🪜 LADDER CLIMB", note, f"Rung {self.rung}/8")
+
+    async def on_pick(self, i, button):
+        if button.value != self.safe:
+            self.lock(); self.stop()
+            return await i.response.edit_message(embed=self.embed(f"💥 The rung broke! You fell from rung **{self.rung}**."), view=self)
+        self.rung += 1
+        if self.rung >= 8:
+            self.lock(); self.stop()
+            return await i.response.edit_message(embed=self.embed("🏆 **You reached the top!**"), view=self)
+        self.safe = random.randrange(2)
+        await i.response.edit_message(embed=self.embed("✅ Safe! Keep climbing. Left or right?"), view=self)
+
+
+@arcade("ladder", "Climb 8 rungs: pick the safe side each time", "skill", ("climb",))
+async def ladder_cmd(ctx):
+    v = LadderView(ctx.author)
+    v.message = await ctx.send(embed=v.embed("Left or right?"), view=v)
+
+
+WIRES = [("Red", "🔴", discord.ButtonStyle.danger), ("Blue", "🔵", discord.ButtonStyle.primary),
+         ("Green", "🟢", discord.ButtonStyle.success), ("Grey", "⚪", discord.ButtonStyle.secondary), ("Yellow", "🟡", discord.ButtonStyle.secondary)]
+
+
+class WireView(SoloView):
+    def __init__(self, user):
+        super().__init__(user, timeout=60)
+        self.safe = random.randrange(5)
+        for k, (n, e, s) in enumerate(WIRES):
+            b = GameButton(k, label=n, emoji=e)
+            b.style = s
+            self.add_item(b)
+        wrong = random.sample([k for k in range(5) if k != self.safe], 2)
+        self.clue = " and ".join(f"**{WIRES[k][0]}**" for k in wrong)
+
+    async def on_pick(self, i, button):
+        self.lock(); self.stop()
+        for c in self.children:
+            if c.value == self.safe:
+                c.style = discord.ButtonStyle.success
+        res = "✂️ **Defused!** 🏆" if button.value == self.safe else f"💥 **BOOM!** The right wire was **{WIRES[self.safe][0]}**."
+        await i.response.edit_message(embed=gem("💣 CUT THE WIRE", res), view=self)
+
+
+@arcade("wirecut", "Defuse the bomb: cut the right wire", "skill", ("defuse", "bomb"))
+async def wirecut_cmd(ctx):
+    v = WireView(ctx.author)
+    v.message = await ctx.send(embed=gem("💣 CUT THE WIRE", f"The bomb is ticking!\nIntel says the safe wire is **not** {v.clue}.\nCut one wire!"), view=v)
+
+
+@arcade("safecrack", "Crack the 3-digit code (Mastermind)", "skill", ("mastermind", "crack"))
+async def safecrack_cmd(ctx):
+    code = random.sample("0123456789", 3)
+    rows = []
+    chk = lambda m: m.author.id == ctx.author.id and m.channel.id == ctx.channel.id and (
+        (m.content.strip().isdigit() and len(m.content.strip()) == 3) or m.content.strip().lower() == "quit")
+
+    def board(note):
+        return gem("🔐 SAFE CRACK", "\n".join(rows) + ("\n\n" if rows else "") + note, f"Try {len(rows)}/8 · 3 different digits · quit to stop")
+    msg = await ctx.send(embed=board("Type a 3-digit guess. 🟢 = right digit & place, 🟡 = right digit, wrong place."))
+    while len(rows) < 8:
+        try:
+            m = await bot.wait_for("message", check=chk, timeout=90)
+        except asyncio.TimeoutError:
+            return await msg.edit(embed=gem("🔐 SAFE CRACK", f"⏰ Time's up! The code was **{''.join(code)}**."))
+        g = m.content.strip()
+        if g.lower() == "quit":
+            return await msg.edit(embed=gem("🔐 SAFE CRACK", f"🏳️ The code was **{''.join(code)}**."))
+        green = sum(a == b for a, b in zip(g, code))
+        yellow = sum(1 for a in g if a in code) - green
+        rows.append(f"`{g}` ⟶ {'🟢' * green}{'🟡' * yellow}{'⚫' * (3 - green - yellow)}")
+        if green == 3:
+            return await msg.edit(embed=gem("🔐 SAFE CRACK", "\n".join(rows) + f"\n\n🏆 Cracked in **{len(rows)}**!"))
+        await msg.edit(embed=board("Keep going!"))
+    await msg.edit(embed=gem("🔐 SAFE CRACK", "\n".join(rows) + f"\n\n💀 The code was **{''.join(code)}**."))
+
+
+# ================================================================ DUELS (10) · challenge a member
+def _reg_duel(name, title, desc, gen, aliases=()):
+    @arcade(name, desc, "duel", aliases, "@user")
+    async def _cmd(ctx, opponent: discord.Member):
+        async def start(i, a, b):
+            await i.response.edit_message(content=None, view=None, embed=gem(
+                title, f"{a.mention} vs {b.mention}\nFirst **correct** answer wins each point. Get ready!"))
+            await asyncio.sleep(1.5)
+            await run_quiz(None, title, gen, 5, [a, b], 15, msg=i.message)
+        await challenge(ctx, opponent, title, "First correct answer wins the point · 5 questions.", start)
+
+
+_MIX = SPACE_Q + SCIENCE_Q + HISTORY_Q + CODING_Q
+for _n, _t, _d, _g in [
+    ("triviaduel", "❓ TRIVIA DUEL", "Mixed trivia duel (2p)", list_gen(_MIX)),
+    ("mathduel", "➗ MATH DUEL", "Quick-maths duel (2p)", gen_mathquiz),
+    ("capitalduel", "🏙 CAPITAL DUEL", "Capital cities duel (2p)", dict_gen(CAPITALS, "What is the capital of **{}**?")),
+    ("flagduel", "🚩 FLAG DUEL", "Flags duel (2p)", dict_gen(FLAGS, "Which country is this?\n# {}")),
+    ("scienceduel", "🔬 SCIENCE DUEL", "Science and space duel (2p)", list_gen(SCIENCE_Q + SPACE_Q)),
+    ("historyduel", "📜 HISTORY DUEL", "History duel (2p)", list_gen(HISTORY_Q)),
+]:
+    _reg_duel(_n, _t, _d, _g)
+
+
+class DiceWarGame(DuelView):
+    def __init__(self, a, b):
+        super().__init__(a, b, timeout=60)
+        self.scores, self.rolls, self.round = [0, 0], [None, None], 1
+        self.log = "Each round both roll 2 dice. First to **3 rounds** wins."
+        self.add_item(GameButton("roll", label="Roll", emoji="🎲"))
+
+    def render(self, final=None):
+        a, b = self.players
+        return gem("🎲 DICE WAR", f"**{a.display_name}** {self.scores[0]} — {self.scores[1]} **{b.display_name}**\n\n{self.log}",
+                   final or f"Round {self.round} · {self.players[self.turn].display_name}, roll!")
+
+    async def on_pick(self, i, button):
+        r1, r2 = random.randint(1, 6), random.randint(1, 6)
+        self.rolls[self.turn] = (r1, r2)
+        who = self.players[self.turn].display_name
+        if self.turn == 0:
+            self.log = f"{who} rolled 🎲 **{r1}** + 🎲 **{r2}** = **{r1 + r2}**"
+            self.turn = 1
+            return await i.response.edit_message(embed=self.render(), view=self)
+        a, b = sum(self.rolls[0]), sum(self.rolls[1])
+        head = f"{self.players[0].display_name}: **{a}**  vs  {self.players[1].display_name}: **{b}**"
+        if a == b:
+            self.log = f"{head}\n🤝 Tie, replay the round!"
+        else:
+            w = 0 if a > b else 1
+            self.scores[w] += 1
+            self.log = f"{head}\n🏆 {self.players[w].display_name} takes the round!"
+            self.round += 1
+        self.rolls, self.turn = [None, None], 0
+        if 3 in self.scores:
+            w = self.scores.index(3)
+            return await i.response.edit_message(embed=self.end(f"🏆 {self.players[w].display_name} wins the war!"), view=self)
+        await i.response.edit_message(embed=self.render(), view=self)
+
+
+async def _dw_start(i, a, b):
+    g = DiceWarGame(a, b)
+    g.message = i.message
+    await i.response.edit_message(content=None, embed=g.render(), view=g)
+
+
+@arcade("dicewar", "Dice duel: first to win 3 rounds (2p)", "duel", ("dw",), "@user")
+async def dicewar_cmd(ctx, opponent: discord.Member):
+    await challenge(ctx, opponent, "🎲 DICE WAR", "Take turns rolling 2 dice. Highest total wins the round, first to 3 wins.", _dw_start)
+
+
+class TugView(discord.ui.View):
+    L = 12
+
+    def __init__(self, a, b):
+        super().__init__(timeout=40)
+        self.players, self.pos, self.message, self.over = [a, b], self.L // 2, None, False
+        self.add_item(GameButton("pull", label="PULL!", emoji="💪"))
+
+    def embed(self, final=None):
+        a, b = self.players
+        rope = "▬" * self.pos + "🪢" + "▬" * (self.L - self.pos)
+        return gem("🪢 TUG OF WAR", f"**{a.display_name}** 🧑 {rope} 🧑 **{b.display_name}**", final or "Mash PULL! Drag the knot to your side.")
+
+    async def interaction_check(self, i):
+        if i.user.id not in (p.id for p in self.players):
+            await i.response.send_message("You're not in this game.", ephemeral=True)
+            return False
+        return True
+
+    def finish(self, text):
+        self.over = True
+        for p in self.players:
+            G_BUSY.discard(p.id)
+        for c in self.children:
+            c.disabled = True
+        self.stop()
+        return self.embed(text)
+
+    async def on_pick(self, i, button):
+        self.pos += 1 if i.user.id == self.players[1].id else -1
+        if self.pos <= 0 or self.pos >= self.L:
+            w = self.players[0] if self.pos <= 0 else self.players[1]
+            return await i.response.edit_message(embed=self.finish(f"🏆 {w.display_name} wins!"), view=self)
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+    async def on_timeout(self):
+        if self.over:
+            return
+        w = None if self.pos == self.L // 2 else self.players[0] if self.pos < self.L // 2 else self.players[1]
+        try:
+            await self.message.edit(embed=self.finish(f"⏰ Time! 🏆 {w.display_name} was ahead." if w else "⏰ Time! 🤝 Dead even."), view=self)
+        except (discord.HTTPException, AttributeError):
+            pass
+
+
+async def _tug_start(i, a, b):
+    v = TugView(a, b)
+    v.message = i.message
+    await i.response.edit_message(content=None, embed=v.embed(), view=v)
+
+
+@arcade("tugwar", "Button-mashing tug of war (2p)", "duel", ("tug",), "@user")
+async def tugwar_cmd(ctx, opponent: discord.Member):
+    await challenge(ctx, opponent, "🪢 TUG OF WAR", "Both mash PULL for 40 seconds. Drag the knot to your side!", _tug_start)
+
+
+class RPSDuelView(discord.ui.View):
+    def __init__(self, a, b):
+        super().__init__(timeout=90)
+        self.players, self.pick, self.score, self.message, self.over = [a, b], {}, [0, 0], None, False
+        self.log = "Pick in secret. First to **2** wins."
+        for e, n in RPS_NAMES.items():
+            self.add_item(GameButton(e, label=n, emoji=e))
+
+    def embed(self, final=None):
+        a, b = self.players
+        waiting = [p.display_name for p in self.players if p.id not in self.pick]
+        return gem("🪨📄✂️ RPS DUEL", f"**{a.display_name}** {self.score[0]} — {self.score[1]} **{b.display_name}**\n\n{self.log}",
+                   final or ("Waiting for: " + ", ".join(waiting)))
+
+    async def interaction_check(self, i):
+        if i.user.id not in (p.id for p in self.players):
+            await i.response.send_message("You're not in this game.", ephemeral=True)
+            return False
+        return True
+
+    def finish(self, text):
+        self.over = True
+        for p in self.players:
+            G_BUSY.discard(p.id)
+        for c in self.children:
+            c.disabled = True
+        self.stop()
+        return self.embed(text)
+
+    async def on_pick(self, i, button):
+        if i.user.id in self.pick:
+            return await i.response.send_message("Already locked in!", ephemeral=True)
+        self.pick[i.user.id] = button.value
+        await i.response.send_message(f"🔒 You picked {button.value}", ephemeral=True)
+        a, b = self.players
+        if len(self.pick) < 2:
+            return await self.message.edit(embed=self.embed(), view=self)
+        x, y = self.pick[a.id], self.pick[b.id]
+        self.pick = {}
+        if x == y:
+            self.log = f"{x} vs {y}: tie, go again!"
+        elif RPS_BEATS[x] == y:
+            self.score[0] += 1
+            self.log = f"{x} beats {y}: **{a.display_name}** wins the round!"
+        else:
+            self.score[1] += 1
+            self.log = f"{y} beats {x}: **{b.display_name}** wins the round!"
+        if 2 in self.score:
+            w = self.players[self.score.index(2)]
+            return await self.message.edit(embed=self.finish(f"🏆 {w.display_name} wins the match!"), view=self)
+        await self.message.edit(embed=self.embed(), view=self)
+
+    async def on_timeout(self):
+        if self.over:
+            return
+        try:
+            await self.message.edit(embed=self.finish("⏰ Game timed out."), view=self)
+        except (discord.HTTPException, AttributeError):
+            pass
+
+
+async def _rpsd_start(i, a, b):
+    v = RPSDuelView(a, b)
+    v.message = i.message
+    await i.response.edit_message(content=None, embed=v.embed(), view=v)
+
+
+@arcade("rpsduel", "Rock Paper Scissors against a member (2p)", "duel", ("rps2",), "@user")
+async def rpsduel_cmd(ctx, opponent: discord.Member):
+    await challenge(ctx, opponent, "🪨📄✂️ RPS DUEL", "Best of 3, both pick in secret.", _rpsd_start)
+
+
+# ================================================================ GROUP (8) · everyone joins in
+class PollView(discord.ui.View):
+    """Anonymous-ish live vote with bars. One vote per person (they can change it)."""
+    def __init__(self, title, text, options, secs=30):
+        super().__init__(timeout=secs)
+        self.title, self.text, self.opts, self.votes, self.message, self.secs = title, text, options, {}, None, secs
+        for k, o in enumerate(options):
+            self.add_item(GameButton(k, label=str(o)[:80], row=k // 2))
+
+    def embed(self, final=False):
+        counts = [sum(1 for v in self.votes.values() if v == k) for k in range(len(self.opts))]
+        tot = sum(counts)
+        lines = []
+        for k, o in enumerate(self.opts):
+            w = round(10 * counts[k] / tot) if tot else 0
+            lines.append(f"**{o}**\n`{'▰' * w}{'▱' * (10 - w)}` {counts[k]}")
+        foot = f"{tot} vote(s) · " + ("voting closed" if final else f"closes in {self.secs}s")
+        top = ""
+        if final and tot:
+            best = max(counts)
+            winners = [self.opts[k] for k, c in enumerate(counts) if c == best]
+            top = "\n\n🏆 " + (f"**{winners[0]}** wins!" if len(winners) == 1 else "It's a tie!")
+        return gem(self.title, f"{self.text}\n\n" + "\n".join(lines) + top, foot)
+
+    async def on_pick(self, i, button):
+        self.votes[i.user.id] = button.value
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+    async def on_timeout(self):
+        for c in self.children:
+            c.disabled = True
+        try:
+            await self.message.edit(embed=self.embed(True), view=self)
+        except (discord.HTTPException, AttributeError):
+            pass
+
+
+async def _poll(ctx, title, text, options, secs=30):
+    v = PollView(title, text, options, secs)
+    v.message = await ctx.send(embed=v.embed(), view=v)
+
+
+THIS_OR_THAT = [("🍕 Pizza", "🍔 Burger"), ("🌞 Summer", "❄️ Winter"), ("🐶 Dogs", "🐱 Cats"), ("🌙 Night owl", "🌅 Early bird"),
+                ("📱 Phone", "💻 PC"), ("🏖 Beach", "🏔 Mountains"), ("☕ Coffee", "🍵 Tea"), ("🎮 Gaming", "🎬 Movies"),
+                ("🦸 Fly", "🫥 Invisible"), ("🍫 Sweet", "🧂 Salty"), ("📚 Books", "📺 TV"), ("🚗 Cars", "🏍 Bikes")]
+
+
+@arcade("thisorthat", "Everyone votes: this or that?", "group", ("tot",))
+async def thisorthat_cmd(ctx):
+    a, b = random.choice(THIS_OR_THAT)
+    await _poll(ctx, "⚖️ THIS OR THAT", "Pick your side!", [a, b])
+
+
+NEVER = ["Never have I ever stayed up all night gaming.", "Never have I ever forgotten someone's birthday.",
+         "Never have I ever sent a text to the wrong person.", "Never have I ever fallen asleep in class or a meeting.",
+         "Never have I ever eaten pizza for breakfast.", "Never have I ever pretended to be sick.",
+         "Never have I ever lost my phone while holding it.", "Never have I ever broken a screen.",
+         "Never have I ever laughed at the wrong moment.", "Never have I ever rage-quit a game."]
+
+
+@arcade("neverhaveiever", "Never have I ever: vote I have / I haven't", "group", ("nhie",))
+async def never_cmd(ctx):
+    await _poll(ctx, "🙈 NEVER HAVE I EVER", f"**{random.choice(NEVER)}**", ["I have 🙋", "I haven't 😇"])
+
+
+MOST_LIKELY = ["is most likely to become famous", "is most likely to oversleep", "is most likely to win a game",
+               "is most likely to get lost", "is most likely to laugh at the wrong time", "is most likely to rage-quit",
+               "is most likely to survive a zombie apocalypse", "is most likely to forget their phone",
+               "is most likely to be a millionaire", "is most likely to adopt 10 cats"]
+
+
+@arcade("mostlikely", "Vote who is most likely to…", "group", ("ml",))
+async def mostlikely_cmd(ctx):
+    pool = [m for m in ctx.guild.members if not m.bot]
+    if len(pool) < 3:
+        return await ctx.send("❌ Not enough members cached for this game.")
+    picks = random.sample(pool, min(4, len(pool)))
+    await _poll(ctx, "🗳 MOST LIKELY TO…", f"**Who {random.choice(MOST_LIKELY)}?**", [m.display_name[:40] for m in picks])
+
+
+class FirstClickView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=20)
+        self.winner, self.t0, self.message = None, 0.0, None
+
+    @discord.ui.button(label="CLICK!", emoji="🟢", style=discord.ButtonStyle.success)
+    async def go(self, i: discord.Interaction, button: discord.ui.Button):
+        if i.user.bot or self.winner:
+            return await i.response.defer()
+        self.winner = i.user
+        for c in self.children:
+            c.disabled = True
+        self.stop()
+        await i.response.edit_message(embed=gem("⚡ FIRST CLICK", f"🏆 {i.user.mention} clicked first in **{(time.monotonic() - self.t0) * 1000:.0f} ms**!"), view=self)
+
+
+@arcade("firstclick", "Everyone waits, first to click wins", "group", ("fc",))
+async def firstclick_cmd(ctx):
+    if ctx.channel.id in G_CHAN:
+        return await ctx.send("❌ A game is already running in this channel.")
+    G_CHAN.add(ctx.channel.id)
+    try:
+        msg = await ctx.send(embed=gem("⚡ FIRST CLICK", "Get ready… a button will appear. **First to click wins!**"))
+        await asyncio.sleep(random.uniform(3, 8))
+        v = FirstClickView()
+        v.message, v.t0 = msg, time.monotonic()
+        await msg.edit(embed=gem("⚡ FIRST CLICK", "🟢 **NOW!**"), view=v)
+        await v.wait()
+        if v.winner is None:
+            for c in v.children:
+                c.disabled = True
+            await msg.edit(embed=gem("⚡ FIRST CLICK", "⌛ Nobody clicked."), view=v)
+    finally:
+        G_CHAN.discard(ctx.channel.id)
+
+
+class JoinView(discord.ui.View):
+    def __init__(self, title, text, secs, host):
+        super().__init__(timeout=secs)
+        self.title, self.text, self.secs, self.message = title, text, secs, None
+        self.users = {host.id: host}
+        self.add_item(GameButton("join", label="Join", emoji="🙋", row=0))
+
+    def embed(self, final=False):
+        names = ", ".join(u.display_name for u in self.users.values())[:900]
+        return gem(self.title, f"{self.text}\n\n**Players ({len(self.users)}):** {names}", "closed" if final else f"joining closes in {self.secs}s")
+
+    async def on_pick(self, i, button):
+        self.users[i.user.id] = i.user
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+
+async def _collect(ctx, title, text, secs=15):
+    v = JoinView(title, text, secs, ctx.author)
+    v.message = await ctx.send(embed=v.embed(), view=v)
+    await v.wait()
+    for c in v.children:
+        c.disabled = True
+    try:
+        await v.message.edit(embed=v.embed(True), view=v)
+    except discord.HTTPException:
+        pass
+    return list(v.users.values())
+
+
+@arcade("luckydraw", "Join a draw, one random winner", "group", ("draw", "giveaway"), "[prize]")
+async def luckydraw_cmd(ctx, *, prize: str = "the glory"):
+    users = await _collect(ctx, "🎁 LUCKY DRAW", f"Prize: **{prize[:100]}**\nPress **Join** to enter!", 20)
+    await ctx.send(embed=gem("🎁 LUCKY DRAW", f"🏆 The winner of **{prize[:100]}** is {random.choice(users).mention}!\n({len(users)} entered)"))
+
+
+class BombView(discord.ui.View):
+    def __init__(self, players):
+        super().__init__(timeout=None)
+        self.players, self.holder, self.passes, self.message = players, random.choice(players), 0, None
+        self.add_item(GameButton("pass", label="Pass the bomb!", emoji="💣"))
+
+    def embed(self, note=None):
+        return gem("💣 BOMB PASS", note or f"The bomb is with {self.holder.mention}!\nPass it before it **explodes**…", f"{len(self.players)} players · {self.passes} passes")
+
+    async def interaction_check(self, i):
+        if i.user.id not in (p.id for p in self.players):
+            await i.response.send_message("You're not in this round.", ephemeral=True)
+            return False
+        return True
+
+    async def on_pick(self, i, button):
+        if i.user.id != self.holder.id:
+            return await i.response.send_message("💣 You don't have the bomb!", ephemeral=True)
+        self.holder = random.choice([p for p in self.players if p.id != self.holder.id])
+        self.passes += 1
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+
+@arcade("bombpass", "Pass the bomb before it explodes (2+ players)", "group", ("hotpotato", "potato"))
+async def bombpass_cmd(ctx):
+    if ctx.channel.id in G_CHAN:
+        return await ctx.send("❌ A game is already running in this channel.")
+    G_CHAN.add(ctx.channel.id)
+    try:
+        users = await _collect(ctx, "💣 BOMB PASS", "Press **Join**. One player holds a ticking bomb, pass it on!", 15)
+        if len(users) < 2:
+            return await ctx.send("❌ Need at least 2 players.")
+        v = BombView(users)
+        v.message = await ctx.send(embed=v.embed(), view=v)
+        await asyncio.sleep(random.uniform(12, 30))
+        for c in v.children:
+            c.disabled = True
+        v.stop()
+        await v.message.edit(embed=gem("💥 BOOM!", f"{v.holder.mention} was holding the bomb. 💀\n\nPasses made: **{v.passes}**"), view=v)
+    finally:
+        G_CHAN.discard(ctx.channel.id)
+
+
+@arcade("wordchain", "Word chain: start with the last letter (60s)", "group", ("chain",))
+async def wordchain_cmd(ctx):
+    if ctx.channel.id in G_CHAN:
+        return await ctx.send("❌ A game is already running in this channel.")
+    G_CHAN.add(ctx.channel.id)
+    try:
+        last = random.choice(["planet", "garden", "tiger", "rocket", "market", "island"])
+        used, score, last_by = {last}, defaultdict(int), None
+        await ctx.send(embed=gem("🔗 WORD CHAIN", f"Start: **{last}**\nType a word that begins with **{last[-1].upper()}**. 3+ letters, no repeats, "
+                                                  "and not twice in a row. You have **60 seconds**!", "✅ accepted · ❌ rejected"))
+        end = time.monotonic() + 60
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                m = await bot.wait_for("message", timeout=left, check=lambda m: (
+                    not m.author.bot and m.channel.id == ctx.channel.id and m.content.strip().isalpha() and " " not in m.content.strip()))
+            except asyncio.TimeoutError:
+                break
+            w = m.content.strip().lower()
+            ok = len(w) >= 3 and w[0] == last[-1] and w not in used and m.author.id != last_by
+            try:
+                await m.add_reaction("✅" if ok else "❌")
+            except discord.HTTPException:
+                pass
+            if ok:
+                used.add(w)
+                last, last_by = w, m.author.id
+                score[m.author.id] += 1
+                await ctx.send(f"➡️ Next letter: **{w[-1].upper()}**", delete_after=6)
+        if not score:
+            return await ctx.send("⌛ Time's up — nobody played.")
+        board = sorted(score.items(), key=lambda x: -x[1])[:5]
+        medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
+        await ctx.send(embed=gem("🔗 WORD CHAIN RESULT", "\n".join(f"{medals[k]} <@{u}> — **{s}** word(s)" for k, (u, s) in enumerate(board))
+                                 + f"\n\nChain length: **{len(used) - 1}**"))
+    finally:
+        G_CHAN.discard(ctx.channel.id)
+
+
+TRUTHS = ["What's your most embarrassing moment?", "What's the last lie you told?", "What's a habit you secretly hate?",
+          "Who was your first crush?", "What's the weirdest thing you've ever eaten?", "What's your biggest fear?",
+          "What's the longest you've gone without sleep?", "What's a skill you wish you had?",
+          "What's the worst gift you've received?", "What app do you waste the most time on?"]
+DARES = ["Type your next 3 messages using only emojis.", "Change your nickname to something silly for 10 minutes.",
+         "Send the 5th photo in your gallery (keep it safe!).", "Talk like a pirate for the next 5 minutes.",
+         "Say a tongue twister 3 times fast in voice or text.", "Write a two-line poem about the person above you.",
+         "Compliment the last 3 people who spoke.", "Do your best impression of the server owner.",
+         "Describe your day using only movie titles.", "End your next 5 messages with 'nya~'."]
+
+
+class TDView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=180)
+        self.message = None
+        self.add_item(GameButton("truth", label="Truth", emoji="🤔", row=0))
+        self.add_item(GameButton("dare", label="Dare", emoji="😈", row=0))
+        self.add_item(GameButton("rand", label="Random", emoji="🎲", row=0))
+
+    async def on_pick(self, i, button):
+        k = random.choice(["truth", "dare"]) if button.value == "rand" else button.value
+        text = random.choice(TRUTHS if k == "truth" else DARES)
+        icon = "🤔 TRUTH" if k == "truth" else "😈 DARE"
+        await i.response.edit_message(embed=gem("🎭 TRUTH OR DARE", f"{i.user.mention} got **{icon}**:\n\n**{text}**"), view=self)
+
+    async def on_timeout(self):
+        for c in self.children:
+            c.disabled = True
+        try:
+            await self.message.edit(view=self)
+        except (discord.HTTPException, AttributeError):
+            pass
+
+
+@arcade("truthdare", "Truth or Dare for the whole channel", "group", ("tod",))
+async def truthdare_cmd(ctx):
+    v = TDView()
+    v.message = await ctx.send(embed=gem("🎭 TRUTH OR DARE", "Anyone can press a button!"), view=v)
+
+
+class CardDuelGame(DuelView):
+    def __init__(self, a, b):
+        super().__init__(a, b, timeout=60)
+        self.scores, self.cards, self.round = [0, 0], [None, None], 1
+        self.log = "Draw a card each round. Highest card wins, first to **3** wins (Ace is high)."
+        self.add_item(GameButton("draw", label="Draw", emoji="🃏"))
+
+    def render(self, final=None):
+        a, b = self.players
+        return gem("🃏 CARD DUEL", f"**{a.display_name}** {self.scores[0]} — {self.scores[1]} **{b.display_name}**\n\n{self.log}",
+                   final or f"Round {self.round} · {self.players[self.turn].display_name}, draw!")
+
+    async def on_pick(self, i, button):
+        c = (random.randint(2, 14), random.choice(CARD_SUITS))
+        self.cards[self.turn] = c
+        show = lambda x: f"{ {11: 'J', 12: 'Q', 13: 'K', 14: 'A'}.get(x[0], x[0]) }{x[1]}"
+        if self.turn == 0:
+            self.log = f"{self.players[0].display_name} drew **{show(c)}**"
+            self.turn = 1
+            return await i.response.edit_message(embed=self.render(), view=self)
+        a, b = self.cards
+        head = f"{self.players[0].display_name}: **{show(a)}**  vs  {self.players[1].display_name}: **{show(b)}**"
+        if a[0] == b[0]:
+            self.log = f"{head}\n🤝 Tie, replay the round!"
+        else:
+            w = 0 if a[0] > b[0] else 1
+            self.scores[w] += 1
+            self.round += 1
+            self.log = f"{head}\n🏆 {self.players[w].display_name} takes the round!"
+        self.cards, self.turn = [None, None], 0
+        if 3 in self.scores:
+            return await i.response.edit_message(embed=self.end(f"🏆 {self.players[self.scores.index(3)].display_name} wins!"), view=self)
+        await i.response.edit_message(embed=self.render(), view=self)
+
+
+async def _cd_start(i, a, b):
+    g = CardDuelGame(a, b)
+    g.message = i.message
+    await i.response.edit_message(content=None, embed=g.render(), view=g)
+
+
+@arcade("cardduel", "High-card duel: first to 3 rounds (2p)", "duel", ("cd",), "@user")
+async def cardduel_cmd(ctx, opponent: discord.Member):
+    await challenge(ctx, opponent, "🃏 CARD DUEL", "Take turns drawing a card. Highest card wins the round, first to 3 wins.", _cd_start)
+
+
+# ================================================================ SPECIAL · TURBO RUSH car race
+CAR_LEN = 16
+CAR_ICONS = ["🏎️", "🚗", "🚙", "🚕", "🚓", "🚐"]
+CAR_BOT_NAMES = ["Turbo Tim", "Drift Queen", "Rocket Ron", "Nitro Nina", "Slick Sam"]
+CAR_HAZARDS = [("☀️", "Clear skies", "clear"), ("🌧️", "Heavy rain", "rain"), ("🛢️", "Oil slick", "oil"),
+               ("🚧", "Roadworks", "work"), ("💨", "Tailwind", "wind")]
+CAR_ACTIVE: set = set()
+
+
+class Racer:
+    def __init__(self, name, icon, user=None):
+        self.name, self.icon, self.user = name, icon, user
+        self.pos, self.nitro, self.choice, self.log = 0, 2, None, ""
+
+    @property
+    def uid(self):
+        return self.user.id if self.user else None
+
+
+def car_resolve(r: "Racer", haz: str) -> str:
+    c = r.choice or "drive"
+    if c == "nitro" and r.nitro <= 0:
+        c = "drive"
+        pre = "⚠️ no nitro left, "
+    else:
+        pre = ""
+    if c == "nitro":
+        r.nitro -= 1
+        risk = 0.6 if haz in ("rain", "oil") else 0.12
+        if random.random() < risk:
+            return "💥 **NITRO spin-out!** +0"
+        gain = 5 + (1 if haz == "wind" else 0)
+        r.pos += gain
+        return f"⚡ NITRO **+{gain}**"
+    if c == "drift":
+        r.nitro = min(3, r.nitro + 1)
+        r.pos += 1
+        return "🛡️ drift **+1** · nitro recharged"
+    # drive
+    if haz == "oil" and random.random() < 0.55:
+        return pre + "🛢️ slid on oil **+0**"
+    gain = {"work": 1, "wind": 3}.get(haz, random.choice((2, 2, 3)))
+    r.pos += gain
+    return pre + f"🚗 drive **+{gain}**"
+
+
+def car_board(racers, rnd, haz=None, note=None, final=None) -> discord.Embed:
+    lines = []
+    for r in sorted(racers, key=lambda x: -x.pos):
+        p = min(r.pos, CAR_LEN)
+        lines.append(f"{r.icon} **{r.name}**  ⚡{r.nitro}\n`{'▰' * p}{'▱' * (CAR_LEN - p)}` 🏁 {p}/{CAR_LEN}"
+                     + (f"\n└ {r.log}" if r.log else ""))
+    head = ""
+    if haz:
+        head = f"{haz[0]} **{haz[1]}** ahead!\n\n"
+    e = gem(f"🏎️ TURBO RUSH · Lap {rnd}" if not final else "🏁 TURBO RUSH · RESULT", head + "\n\n".join(lines) + (f"\n\n{note}" if note else ""),
+            None if final else "🚗 Drive +2 safe · ⚡ Nitro +5 (risky in rain/oil) · 🛡️ Drift +1 & recharge")
+    return e
+
+
+class CarRoundView(discord.ui.View):
+    def __init__(self, humans):
+        super().__init__(timeout=9)
+        self.humans, self.message = {h.uid: h for h in humans}, None
+        for k, (lab, emo, val) in enumerate([("Drive", "🚗", "drive"), ("Nitro", "⚡", "nitro"), ("Drift", "🛡️", "drift")]):
+            self.add_item(GameButton(val, label=lab, emoji=emo, row=0))
+
+    async def interaction_check(self, i):
+        if i.user.id not in self.humans:
+            await i.response.send_message("You're not in this race. Start your own with the car race command!", ephemeral=True)
+            return False
+        return True
+
+    async def on_pick(self, i, button):
+        r = self.humans[i.user.id]
+        r.choice = button.value
+        extra = f" (⚡ {r.nitro} left)" if button.value == "nitro" else ""
+        await i.response.send_message(f"🔒 Locked in: **{button.label}**{extra}", ephemeral=True)
+        if all(h.choice for h in self.humans.values()):
+            self.stop()
+
+
+class CarLobby(discord.ui.View):
+    def __init__(self, host):
+        super().__init__(timeout=40)
+        self.host, self.users, self.started, self.message = host, {host.id: host}, False, None
+        self.add_item(GameButton("join", label="Join", emoji="🏎️", row=0))
+        self.add_item(GameButton("start", label="Start now", emoji="🚦", row=0))
+
+    def embed(self):
+        names = "\n".join(f"{CAR_ICONS[k % 6]} {u.display_name}" for k, u in enumerate(self.users.values()))
+        return gem("🏎️ TURBO RUSH", f"**{self.host.display_name}** opened a race!\nPress **Join** (up to 6 racers). Bots fill empty seats.\n\n{names}",
+                   "Starts in 40s, or when the host presses Start")
+
+    async def on_pick(self, i, button):
+        if button.value == "start":
+            if i.user.id != self.host.id:
+                return await i.response.send_message("Only the host can start.", ephemeral=True)
+            self.started = True
+            await i.response.defer()
+            return self.stop()
+        if len(self.users) >= 6 and i.user.id not in self.users:
+            return await i.response.send_message("The grid is full (6).", ephemeral=True)
+        self.users[i.user.id] = i.user
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+
+@arcade("carrace", "🏎 SPECIAL: Turbo Rush, a multiplayer car race with nitro, drift and weather", "race", ("race", "turbo", "cars"))
+async def carrace_cmd(ctx):
+    if ctx.channel.id in CAR_ACTIVE:
+        return await ctx.send("❌ A race is already running in this channel.")
+    CAR_ACTIVE.add(ctx.channel.id)
+    try:
+        lobby = CarLobby(ctx.author)
+        lobby.message = await ctx.send(embed=lobby.embed(), view=lobby)
+        await lobby.wait()
+        for c in lobby.children:
+            c.disabled = True
+        racers = [Racer(u.display_name[:16], CAR_ICONS[k % 6], u) for k, u in enumerate(lobby.users.values())]
+        names = random.sample(CAR_BOT_NAMES, len(CAR_BOT_NAMES))
+        while len(racers) < max(3, min(len(racers) + 1, 4)):
+            k = len(racers)
+            racers.append(Racer(names.pop(), CAR_ICONS[k % 6]))
+        humans = [r for r in racers if r.user]
+        msg = lobby.message
+        await msg.edit(embed=gem("🚦 TURBO RUSH", "Engines on…\n**3…**"), view=None)
+        for n in ("2…", "1…", "🏁 **GO!**"):
+            await asyncio.sleep(0.8)
+            await msg.edit(embed=gem("🚦 TURBO RUSH", f"Engines on…\n**{n}**"))
+        for rnd in range(1, 21):
+            haz = random.choice(CAR_HAZARDS)
+            for r in racers:
+                r.choice, r.log = None, ""
+                if not r.user:  # bots
+                    r.choice = random.choices(["drive", "nitro", "drift"], weights=[5, 2 if haz[2] not in ("rain", "oil") else 0.4, 2])[0] if r.nitro else random.choice(["drive", "drift"])
+            view = CarRoundView(humans)
+            view.message = msg
+            await msg.edit(embed=car_board(racers, rnd, haz, "⏱️ **9 seconds** to choose!"), view=view)
+            await view.wait()
+            for c in view.children:
+                c.disabled = True
+            for r in racers:
+                r.log = car_resolve(r, haz[2])
+            done = [r for r in racers if r.pos >= CAR_LEN]
+            await msg.edit(embed=car_board(racers, rnd, haz), view=view)
+            if done:
+                break
+            await asyncio.sleep(1.2)
+        ranked = sorted(racers, key=lambda r: -r.pos)
+        medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣"]
+        podium = "\n".join(f"{medals[k]} {r.icon} **{r.name}** · {min(r.pos, CAR_LEN)}/{CAR_LEN}" for k, r in enumerate(ranked))
+        w = ranked[0]
+        await msg.edit(embed=gem("🏁 TURBO RUSH · RESULT", f"🏆 **{w.name}** wins the race!\n\n{podium}", "Run the car race command again for a rematch"), view=None)
+    finally:
+        CAR_ACTIVE.discard(ctx.channel.id)
+
+
+# ================================================================ /play + games menu
+CLASSIC_GAMES = [(c.split()[0], d) for c, d in GAME_LIST]   # (command, description) of the original 21
+
+
+def _all_games() -> dict:
+    out = {n: (d, "classic") for n, d in CLASSIC_GAMES}
+    out.update({n: (d, c) for n, (d, c, _a) in ARCADE.items()})
+    return out
+
+
+@bot.hybrid_command(name="play", description="Launch any of the 100 games")
+@commands.guild_only()
+@app_commands.describe(game="Which game", opponent="Opponent for duels", text="Extra text (8ball question, pick options, flip call…)")
+async def play_cmd(ctx, game: str, opponent: Optional[discord.Member] = None, *, text: Optional[str] = None):
+    name = game.lower().strip().removeprefix(px(ctx))
+    cmd = bot.get_command(name)
+    if cmd is None or cmd.hidden or name not in _all_games():
+        return await ctx.send(f"❌ Unknown game `{game[:30]}`. Use the games menu to browse all 100.")
+    params = cmd.clean_params
+    kw = {}
+    for pn, pr in params.items():
+        ann = pr.annotation
+        if ann in (discord.Member, Optional[discord.Member]) and opponent:
+            kw[pn] = opponent
+        elif ann in (str, Optional[str]) and text:
+            kw[pn] = text
+    try:
+        await ctx.invoke(cmd, **kw)
+    except TypeError:
+        await ctx.send(f"❌ `{name}` needs: `{p_usage(ctx, cmd)}`")
+
+
+def p_usage(ctx, cmd) -> str:
+    return f"{px(ctx)}{cmd.qualified_name} {cmd.signature}".strip()
+
+
+@play_cmd.autocomplete("game")
+async def play_auto(interaction: discord.Interaction, current: str):
+    cur = current.lower()
+    names = [n for n in _all_games() if cur in n]
+    return [app_commands.Choice(name=n, value=n) for n in sorted(names)[:25]]
+
+
+class GamesView(discord.ui.View):
+    def __init__(self, author_id: int, p: str):
+        super().__init__(timeout=180)
+        self.author_id, self.p, self.message, self.cat = author_id, p, None, None
+        keys = list(ARCADE_CATS)
+        for k, key in enumerate(keys):
+            emo, lab = ARCADE_CATS[key]
+            b = discord.ui.Button(label=lab, emoji=emo, style=discord.ButtonStyle.secondary, row=k // 4)
+            b.callback = self._mk(key)
+            self.add_item(b)
+        home = discord.ui.Button(label="Home", emoji="🏠", style=discord.ButtonStyle.primary, row=2)
+        home.callback = self._home
+        self.add_item(home)
+
+    def home(self) -> discord.Embed:
+        games = _all_games()
+        counts = {k: sum(1 for _, c in games.values() if c == k) for k in ARCADE_CATS}
+        lines = "\n".join(f"{ARCADE_CATS[k][0]} **{ARCADE_CATS[k][1]}** · {counts[k]}" for k in ARCADE_CATS)
+        return gem("🎮 ARCADE", f"**{len(games)} games** · tap a category\n\n{lines}",
+                   f"{self.p}play <game> or {self.p}<game> · duels need @user")
+
+    def page(self, key: str) -> discord.Embed:
+        games = _all_games()
+        rows = [(n, d) for n, (d, c) in games.items() if c == key]
+        usage = {n: a for n, (_, c, a) in ARCADE.items()}
+        text = "\n".join(f"`{self.p}{n}{(' ' + usage[n]) if usage.get(n) else ''}` {d.split(' (')[0][:46]}" for n, d in rows)
+        emo, lab = ARCADE_CATS[key]
+        return gem(f"{emo} {lab.upper()} · {len(rows)}", text[:4000], "Tap another category · Home to go back")
+
+    async def _home(self, i: discord.Interaction):
+        await i.response.edit_message(embed=self.home(), view=self)
+
+    def _mk(self, key):
+        async def cb(i: discord.Interaction):
+            await i.response.edit_message(embed=self.page(key), view=self)
+        return cb
+
+    async def interaction_check(self, i):
+        if i.user.id != self.author_id:
+            await i.response.send_message("That menu isn't yours. Run the games command yourself.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        for c in self.children:
+            c.disabled = True
+        try:
+            await self.message.edit(view=self)
+        except (discord.HTTPException, AttributeError):
+            pass
+
+
+@bot.hybrid_command(name="games", aliases=["arcade"], description="Browse all 100 games")
 @commands.guild_only()
 async def games_cmd(ctx):
-    p = get_guild_prefix(ctx.guild)
-    await ctx.send(embed=gem("🎮 ARCADE", "\n".join(f"▸ `{p}{c}` ⟶ {d}" for c, d in GAME_LIST),
-                             "Tip: run typing games in a channel marked safe (automod safe add) so spam checks stay out of the way"))
+    v = GamesView(ctx.author.id, px(ctx))
+    v.message = await ctx.send(embed=v.home(), view=v)
 
 
 # ---------------- futuristic announcements ----------------
