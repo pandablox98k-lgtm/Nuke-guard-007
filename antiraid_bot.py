@@ -3036,6 +3036,10 @@ def help_pages(p: str):
             ("invitetrack [on|off]", "switch tracking on/off (Manage Server)"),
             ("invitebonus @user <n>", "add or remove invites by hand (Manage Server)"),
         ]),
+        ("📊", "Messages", [
+            ("messages [daily|weekly|monthly|all] [#channel] [@user]", "message counts per channel / member"),
+            ("msgtrack [on|off]", "switch message tracking on/off (Manage Server)"),
+        ]),
         ("👑", "Owner", [
             ("/set data centre", "bot owner: make this server the data centre"),
             ("gblacklist [add|remove] @user|id", "bot owner: global ban on sight"),
@@ -3355,6 +3359,10 @@ CHANGELOG = [
         "The bot now tracks which invite each member used: `invites [@user]`, `invitetop`, `inviter @user`. Real invites = joins minus leavers minus fake (accounts under 7 days old).",
         "Rejoining never double counts. Staff can fix numbers with `invitebonus @user <n>` and switch tracking with `invitetrack on|off`. Needs the Manage Server permission.",
         "Reaching 5 or 25 invites posts a Reward Unlocked message automatically. The My Invites button now uses these counts. New Invites page in the dashboard.",
+    ]),
+    ("Message Tracker", [
+        "Every channel is counted separately, per member, per day: `messages [daily|weekly|monthly|all] [#channel] [@user]` (aliases `msgs`, `msgcount`).",
+        "Filters work in any order and combine: a channel, a member, or both. Counts are saved with your server data. `msgtrack on|off` switches it.",
     ]),
 ]
 
@@ -6474,6 +6482,146 @@ async def invitebonus_cmd(ctx, member: discord.Member, amount: int):
     save_config()
     await ctx.send(f"✅ **{member.display_name}** now has **{inv_stats(ctx.guild.id, member.id)['real']}** invites.")
     await inv_check_milestones(ctx.guild, member.id)
+
+
+# ---------------- message tracker ----------------
+# Counts every message per channel AND per member, per day (UTC). Saved with the rest of the server config
+# (so it goes to your data centre). Daily detail is kept for MSGTRACK_KEEP_DAYS; all-time totals are kept forever.
+# Powers ₹messages (aliases ₹msgs, ₹msgcount) and ₹msgtrack on|off.
+MSGTRACK_KEEP_DAYS = 35
+MSG_PERIODS = {
+    "daily": 1, "day": 1, "today": 1, "d": 1,
+    "weekly": 7, "week": 7, "w": 7,
+    "monthly": 30, "month": 30, "m": 30,
+    "all": None, "alltime": None, "total": None,
+}
+_mt_save_task = None
+
+
+def mt_cfg(guild_id: int) -> dict:
+    t = gcfg(guild_id).setdefault("msgtrack", {})
+    t.setdefault("enabled", True)
+    t.setdefault("days", {})   # "YYYY-MM-DD" -> {channel_id: {user_id: count}}
+    t.setdefault("all", {})    # channel_id -> {user_id: count}   (never pruned)
+    t.setdefault("since", time.time())
+    return t
+
+
+def mt_save_soon() -> None:
+    """Debounced save: a busy chat must not rewrite the config on every message."""
+    global _mt_save_task
+    if _mt_save_task and not _mt_save_task.done():
+        return
+
+    async def _go():
+        await asyncio.sleep(60)
+        save_config()
+    _mt_save_task = asyncio.get_running_loop().create_task(_go())
+
+
+@bot.listen("on_message")
+async def mt_on_message(message: discord.Message):
+    if message.guild is None or message.author.bot or message.webhook_id:
+        return
+    t = mt_cfg(message.guild.id)
+    if not t["enabled"]:
+        return
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    cid, uid = str(message.channel.id), str(message.author.id)
+    if day not in t["days"]:   # first message of a new day: drop days we no longer need
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=MSGTRACK_KEEP_DAYS)).strftime("%Y-%m-%d")
+        for d in [d for d in t["days"] if d < cutoff]:
+            del t["days"][d]
+    chan = t["days"].setdefault(day, {}).setdefault(cid, {})
+    chan[uid] = chan.get(uid, 0) + 1
+    allc = t["all"].setdefault(cid, {})
+    allc[uid] = allc.get(uid, 0) + 1
+    mt_save_soon()
+
+
+def mt_collect(guild_id: int, days: Optional[int], cid: Optional[int], uid: Optional[int]):
+    """Returns (total, {channel_id: n}, {user_id: n}) for the filter."""
+    t = mt_cfg(guild_id)
+    if days is None:
+        sources = [t["all"]]
+    else:
+        today = datetime.now(timezone.utc)
+        sources = [t["days"].get((today - timedelta(days=i)).strftime("%Y-%m-%d"), {}) for i in range(days)]
+    by_c, by_u, total = defaultdict(int), defaultdict(int), 0
+    for src in sources:
+        for c, users in src.items():
+            if cid and c != str(cid):
+                continue
+            for u, n in users.items():
+                if uid and u != str(uid):
+                    continue
+                by_c[int(c)] += n
+                by_u[int(u)] += n
+                total += n
+    return total, by_c, by_u
+
+
+def mt_top(d: dict, limit: int = 10) -> list:
+    return sorted(d.items(), key=lambda kv: -kv[1])[:limit]
+
+
+@bot.command(name="messages", aliases=["msgs", "msgcount"],
+             help="Message counts per channel / member.  ₹messages [daily|weekly|monthly|all] [#channel] [@user]")
+@commands.guild_only()
+async def messages_cmd(ctx, *, args: str = ""):
+    days, label_key = 1, "daily"
+    channel = member = None
+    for tok in args.split():
+        low = tok.lower()
+        if low in MSG_PERIODS:
+            days, label_key = MSG_PERIODS[low], low
+            continue
+        try:
+            channel = await commands.GuildChannelConverter().convert(ctx, tok)
+            continue
+        except commands.BadArgument:
+            pass
+        try:
+            member = await commands.MemberConverter().convert(ctx, tok)
+            continue
+        except commands.BadArgument:
+            return await ctx.send(f"❌ I don't understand `{tok}`. Use: `{px(ctx)}messages daily|weekly|monthly|all [#channel] [@user]`.")
+    t = mt_cfg(ctx.guild.id)
+    total, by_c, by_u = mt_collect(ctx.guild.id, days, channel.id if channel else None, member.id if member else None)
+    label = {1: "Today (UTC)", 7: "Last 7 days", 30: "Last 30 days", None: "All time"}[days]
+    scope = [x.mention for x in (channel, member) if x] or ["whole server"]
+    e = discord.Embed(title="📊 MESSAGE TRACKER", color=SCI_CYAN,
+                      description=f"**{label}** · {' · '.join(scope)}\n```yaml\nMESSAGES: {total:,}\n```")
+    if not channel and by_c:
+        lines = []
+        for i, (cid, n) in enumerate(mt_top(by_c), 1):
+            ch = ctx.guild.get_channel_or_thread(cid)
+            lines.append(f"`{i}.` {ch.mention if ch else f'#deleted-{cid}'} — **{n:,}**")
+        e.add_field(name="By channel", value="\n".join(lines), inline=False)
+    if not member and by_u:
+        lines = [f"`{i}.` <@{uid}> — **{n:,}**" for i, (uid, n) in enumerate(mt_top(by_u), 1)]
+        e.add_field(name="Top members", value="\n".join(lines), inline=False)
+    if not t["enabled"]:
+        e.set_footer(text="⚠ Tracking is switched OFF in this server")
+    elif total == 0:
+        e.set_footer(text="Nothing tracked for this filter yet · counting started "
+                          + datetime.fromtimestamp(t["since"], timezone.utc).strftime("%Y-%m-%d"))
+    else:
+        e.set_footer(text="Counting since " + datetime.fromtimestamp(t["since"], timezone.utc).strftime("%Y-%m-%d"))
+    await ctx.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command(name="msgtrack", help="Switch message tracking on/off.  ₹msgtrack [on|off]")
+@commands.guild_only()
+@owner_perms(manage_guild=True)
+async def msgtrack_cmd(ctx, state: Optional[str] = None):
+    t = mt_cfg(ctx.guild.id)
+    if state and state.lower() in ("on", "off"):
+        t["enabled"] = state.lower() == "on"
+        save_config()
+    chans = len(t["all"])
+    await ctx.send(f"{'✅' if t['enabled'] else '⚠️'} Message tracking is **{'on' if t['enabled'] else 'off'}**. "
+                   f"{chans} channel(s) tracked.")
 
 
 # ---------------- error handling ----------------
