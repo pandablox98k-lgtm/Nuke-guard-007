@@ -244,6 +244,44 @@ def setup(app, bot, ns):
                           if not r.is_default() and not r.managed][:100],
                 "types": {k: [v[0], v[1]] for k, v in ns["ANN_TYPES"].items()}}
 
+    def inv_state(guild):
+        t = ns["inv_cfg"](guild.id)
+        return {"enabled": t["enabled"], "tracked": len(t["by"]),
+                "top": [{"id": str(r["uid"]), "name": member_name(guild, r["uid"]), "real": r["real"], "joins": r["joins"],
+                         "left": r["left"], "fake": r["fake"], "bonus": r["bonus"]}
+                        for r in ns["inv_leaderboard"](guild.id, 15)],
+                "feed": [{"t": f["t"], "name": member_name(guild, f["uid"]), "goal": f["goal"]} for f in t["feed"][:10]],
+                "goals": [[g, i, x] for g, i, x in ns["INVITE_MILESTONES"]]}
+
+    @guarded
+    @perm("announce")
+    async def invites_cfg(req, s, guild):
+        body = await req.json()
+        t = ns["inv_cfg"](guild.id)
+        bad = lambda msg: web.json_response({"error": msg}, status=400)
+        if "enabled" in body:
+            t["enabled"] = bool(body["enabled"])
+            ns["save_config"]()
+            if t["enabled"] and not await ns["inv_refresh"](guild):
+                return bad("Tracking is on, but I need the Manage Server permission to see invites.")
+        if "bonus" in body:
+            b = body["bonus"] or {}
+            try:
+                uid, amount = int(b.get("user_id")), int(b.get("amount"))
+            except (TypeError, ValueError):
+                return bad("Enter a user ID and a whole number.")
+            m = guild.get_member(uid)
+            if not m or m.bot:
+                return bad("That person isn't in this server.")
+            if not -1000 <= amount <= 1000:
+                return bad("Pick an amount between -1000 and 1000.")
+            t["bonus"][str(uid)] = t["bonus"].get(str(uid), 0) + amount
+            ns["save_config"]()
+            await ns["threat"](guild, "📨 Invites adjusted", f"{m.mention} {amount:+d} by **{s['name']}** via the dashboard.",
+                               color=discord.Color.orange(), user=m)
+            await ns["inv_check_milestones"](guild, uid)
+        return web.json_response(inv_state(guild))
+
     @guarded
     @perm("announce")
     async def announce_cfg(req, s, guild):
@@ -352,6 +390,7 @@ def setup(app, bot, ns):
                        "quarantined": d["counts"]["quarantined"] if L("quarantine") else None}
         d["access"] = {sc: ("manage" if L(sc) == 2 else "view") for sc in ns["DASH_SCOPES"] if L(sc)}
         d["announce"] = ann_state(guild) if L("announce") else None
+        d["invites"] = inv_state(guild) if L("announce") else None
         d["root"] = d["owner"]
         if d["root"]:
             d["delegates"] = delegates(guild)
@@ -727,6 +766,7 @@ def setup(app, bot, ns):
     r.add_get(r"/api/guild/{gid:\d+}/members", members)
     r.add_post(r"/api/guild/{gid:\d+}/verify", verify_cfg)
     r.add_post(r"/api/guild/{gid:\d+}/announce", announce_cfg)
+    r.add_post(r"/api/guild/{gid:\d+}/invites", invites_cfg)
     r.add_post(r"/api/guild/{gid:\d+}/member", member_action)
     r.add_post(r"/api/guild/{gid:\d+}/access", access_cfg)
     logging.info("Dashboard ready at %s/dashboard", BASE)
@@ -919,9 +959,9 @@ out:'<path d="M9 4H5v16h4M16 8l4 4-4 4M20 12H9"/>',arrow:'<path d="M5 12h14M13 6
 const ic=n=>`<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
 const NAV=[['PROTECTION & RECOVERY',[['antiraid','Anti-Raid','siren'],['antinuke','Anti-Nuke','shield'],['watch','Risk Watchlist','alert'],['quarantine','Quarantine','lock'],['verify','Verification','shield'],['members','Members','users'],['warnings','Warnings','alert']]],
 ['OVERVIEW',[['summary','Summary','grid'],['feed','Threat Feed','pulse'],['updates','Updates','spark'],['help','Help Centre','compass']]],
-['COMMUNITY',[['announce','Announcements','spark']]],
+['COMMUNITY',[['announce','Announcements','spark'],['invites','Invites','users']]],
 ['CONFIGURE',[['access','Dashboard Access','lock'],['trusted','Trusted Members','users'],['safe','Channel Protection','shield'],['settings','Settings','cog'],['limits','Detection Limits','sliders']]]];
-const PSC={antiraid:'antiraid',feed:'antiraid',antinuke:'antinuke',watch:'members',warnings:'members',members:'members',quarantine:'quarantine',verify:'verify',announce:'announce',trusted:'config',safe:'config',settings:'config',limits:'config'};
+const PSC={antiraid:'antiraid',feed:'antiraid',antinuke:'antinuke',watch:'members',warnings:'members',members:'members',quarantine:'quarantine',verify:'verify',announce:'announce',invites:'announce',trusted:'config',safe:'config',settings:'config',limits:'config'};
 const can=pg=>pg==='access'?!!G.root:!PSC[pg]||!!G.access[PSC[pg]];
 const kind=t=>/🚨|🔒|🛡️|⚠️|🔴/.test(t)?'bad':/🟢|🔓|📋|✅/.test(t)?'ok':'';
 const fmtUp=s=>{const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+'d ':'')+h+'h '+m+'m'};
@@ -989,7 +1029,7 @@ feed:()=>head('Threat Feed','Saved history: the latest 200 entries, kept across 
 updates:()=>head('Updates','Oldest to newest, same as /whatsnew.')+panel('What’s new','',ME.changelog.map((c,i)=>`<details ${i===ME.changelog.length-1?'open':''}><summary><b>Update ${i+1} — ${esc(c.title)}</b></summary><ul>${c.items.map(x=>`<li>${esc(x).replace(/`([^`]+)`/g,'<span class="mono">$1</span>')}</li>`).join('')}</ul></details>`).join('')),
 trusted:()=>head('Trusted Members','Skipped by auto-mod.')+panel('Trusted members','',`<div class="chips">${G.trusted.length?G.trusted.map(t=>`<span class="chip">${esc(t.name)} <span class="mono mut">${t.id}</span><button data-act="untrust" data-id="${t.id}" aria-label="Remove">✕</button></span>`).join(''):'<span class="mut">No one yet.</span>'}</div>
  <p style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px"><input type="text" id="tid" placeholder="User ID" inputmode="numeric"> <button data-act="trustadd">Add</button></p>`),
-access:()=>{const SC=[['antiraid','Anti-Raid & Threat Feed'],['antinuke','Anti-Nuke'],['quarantine','Quarantine'],['verify','Verification'],['members','Members, Warnings & Watchlist'],['announce','Announcements'],['config','Settings, Trusted, Channels & Limits']],
+access:()=>{const SC=[['antiraid','Anti-Raid & Threat Feed'],['antinuke','Anti-Nuke'],['quarantine','Quarantine'],['verify','Verification'],['members','Members, Warnings & Watchlist'],['announce','Announcements & Invites'],['config','Settings, Trusted, Channels & Limits']],
  rows=cur=>SC.map(x=>`<label class="f">${x[1]}</label><select data-sc="${x[0]}"><option value="">No access</option><option value="view" ${cur[x[0]]==='view'?'selected':''}>View only</option><option value="manage" ${cur[x[0]]==='manage'?'selected':''}>Manage</option></select>`).join('');
  return head('Dashboard Access','Only the server owner and bot owner open everything. Everyone else needs delegation, section by section.')+
  panel('Delegates','Changes apply instantly and are logged to the threat log. Delegates can never delegate further.',G.delegates.length?G.delegates.map(d=>`<div class="card2" data-uid="${d.id}"><div class="row2"><div><b>${esc(d.name)}</b> <span class="mono mut">${d.id}</span>${d.present?'':' <span class="tag bad">not in server</span>'}</div><button class="danger" data-act="accrevoke">Revoke all</button></div>${rows(d.scopes)}<p><button class="pri" data-act="accsave">Save</button></p></div>`).join(''):'<p class="mut">No one is delegated yet. Only you and the bot owner can open the dashboard.</p>')+
@@ -1020,6 +1060,14 @@ verify:()=>{const v=G.verify,roles=sel=>G.roles.map(r=>`<option value="${r.id}" 
  `<p class="mut">Locking hides every channel except the verify channel from Unverified members. People already in the server keep access, and new channels are locked automatically.</p>
  <p style="display:flex;gap:10px;flex-wrap:wrap"><button class="danger" data-act="vlock">Lock channels</button><button data-act="vunlock">Unlock</button></p>`)+
  panel('Sync roles','Fix existing members in one go.',`<p class="mut">Removes Unverified from everyone who has the Verified role, and gives Unverified to everyone who doesn't. Bots and members above the bot are skipped.</p><p><button class="danger" data-act="vsync">Scan and fix roles</button></p>`)},
+invites:()=>{const I=G.invites,medal=['🥇','🥈','🥉'];
+ const rows=I.top.length?I.top.map((r,i)=>`<div class="ev"><div class="row2"><div><b>${medal[i]||'#'+(i+1)} ${esc(r.name)}</b> <span class="mono mut">${r.id}</span><div class="mut">${r.joins} joined · ${r.left} left · ${r.fake} fake${r.bonus?' · bonus '+(r.bonus>0?'+':'')+r.bonus:''}</div></div><b style="font-size:22px">${r.real}</b></div></div>`).join(''):'<p class="mut">No invites tracked yet. Counting starts from the moment tracking is on.</p>';
+ const feed=I.feed.length?I.feed.map(f=>`<div class="ev ok"><time>${new Date(f.t*1000).toLocaleString()}</time><b>🎁 ${esc(f.name)} reached ${f.goal} invites</b></div>`).join(''):'<p class="mut">No rewards unlocked yet.</p>';
+ return head('Invites','Who invited who. Real invites = joins minus leavers minus fake accounts (under 7 days old).')+
+ panel('Tracking',`${I.tracked} member(s) tracked. The bot needs Manage Server to see invites.`,`<div class="ctl">${sw(I.enabled?'On':'Off',I.enabled,'invtoggle')}</div>`)+
+ panel('Leaderboard','Top 15 by real invites.',rows)+
+ panel('Reward milestones','Reaching one posts a Reward Unlocked message in the broadcast channel.',`<p class="mut">${I.goals.map(g=>g[1]+' '+g[0]+' invites → '+esc(g[2])).join('<br>')}</p>`+feed)+
+ panel('Adjust invites','Add or remove invites by hand. Use a negative number to remove.',`<label class="f" for="invU">User ID</label><input type="text" id="invU" inputmode="numeric" placeholder="User ID" autocomplete="off"><label class="f" for="invN">Amount</label><input type="text" id="invN" inputmode="numeric" placeholder="5 or -2" autocomplete="off"><p class="btns"><button class="pri" data-act="invbonus">Apply</button></p>`)},
 announce:()=>{const A=G.announce,hist=A.history.length?A.history.map(h=>`<div class="ev"><time>${new Date(h.t*1000).toLocaleString()}</time><b>#${String(h.n).padStart(4,'0')} · ${esc(h.title)}</b><div class="mut">${esc((A.types[h.kind]||['',''])[0])} · by ${esc(h.by)}</div></div>`).join(''):'<p class="mut">Nothing sent yet.</p>';
  return head('Announcements','Send sci-fi broadcasts to your community. Same thing as <span class="mono">'+esc(G.prefix)+'announce</span> in Discord.')+
  panel('Compose broadcast','The preview updates as you type. Nothing is sent until you press Transmit.',
@@ -1083,6 +1131,8 @@ app.onclick=async e=>{const b=e.target.closest('[data-act]');if(!b)return;const 
    await api(p+'/member',body);G=await api(p);G.checked=new Date().toLocaleString();show();return}
   if(a==='vtoggle'){G.verify=await api(p+'/verify',{enabled:!G.verify.enabled});show()}
   if(a==='vsave'||a==='vpost'){G.verify=await api(p+'/verify',{role:$('#vrole').value,member_role:$('#vmem').value,channel:$('#vch').value,post:a==='vpost'});show();$('#saved').textContent=a==='vpost'?'Saved and posted':'Saved'}
+  if(a==='invtoggle'){G.invites=await api(p+'/invites',{enabled:!G.invites.enabled});show();return}
+  if(a==='invbonus'){const u=$('#invU').value.trim(),n=$('#invN').value.trim();if(!u||!n){toast('Enter a user ID and an amount.','bad');return}G.invites=await api(p+'/invites',{bonus:{user_id:u,amount:n}});show();toast('Invites updated','ok');return}
   if(a==='annsend'){const t=$('#annT').value.trim(),m=$('#annB').value.trim();if(!t||!m){toast('Add a title and a message first.','bad');return}if(!confirm('Transmit this broadcast now?'))return;G.announce=await api(p+'/announce',{kind:$('#annK').value,title:t,body:m,ping:$('#annP').value,rewards:$('#annR').checked});show();toast('Broadcast transmitted','ok');return}
   if(a==='annlaunch'){if(!confirm('Post the Nuke Guard 007 launch announcement with reward buttons?'))return;G.announce=await api(p+'/announce',{launch:true,ping:$('#annP').value});show();toast('Launch broadcast transmitted','ok');return}
   if(a==='anncfg'){G.announce=await api(p+'/announce',{channel:$('#annCh').value,role:$('#annRole').value});show();$('#saved').textContent='Saved'}

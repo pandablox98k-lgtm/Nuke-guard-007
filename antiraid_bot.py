@@ -179,7 +179,7 @@ DASH_SCOPES = {
     "verify": "Verification",
     "members": "Members, Warnings & Watchlist",
     "config": "Settings, Trusted, Channels & Limits",
-    "announce": "Announcements",
+    "announce": "Announcements & Invites",
 }
 DASH_RANK = {"view": 1, "manage": 2}
 DASH_MAX_DELEGATES = 25
@@ -613,7 +613,8 @@ async def _dc_put(ch, gid: int, kind: str, *, embed=None, text=None) -> None:
             dc_view_msgs.pop(key, None)
     if msg is None:
         async for m in ch.history(limit=15):
-            if m.author.id == bot.user.id and (text is not None) == bool(m.attachments):
+            # Only real messages: pinning posts a "pinned a message" system message from the bot, which Discord won't let anyone edit (error 50021).
+            if m.type is discord.MessageType.default and m.author.id == bot.user.id and (text is not None) == bool(m.attachments):
                 msg = m
                 break
     kwargs = {}
@@ -3028,6 +3029,13 @@ def help_pages(p: str):
             ("announce role @role", "role used by the role ping option"),
             ("announce launch", "post the Nuke Guard 007 launch with reward buttons"),
         ]),
+        ("📨", "Invites", [
+            ("invites [@user]", "invite stats: real, joins, left, fake + reward progress"),
+            ("invitetop", "top 10 inviters"),
+            ("inviter [@user]", "who invited this member"),
+            ("invitetrack [on|off]", "switch tracking on/off (Manage Server)"),
+            ("invitebonus @user <n>", "add or remove invites by hand (Manage Server)"),
+        ]),
         ("👑", "Owner", [
             ("/set data centre", "bot owner: make this server the data centre"),
             ("gblacklist [add|remove] @user|id", "bot owner: global ban on sight"),
@@ -3342,6 +3350,11 @@ CHANGELOG = [
         "New `announce` control panel: pick Update, Alert, Event or Maintenance, set the ping, write it in a form, preview, then Transmit.",
         "Broadcasts use the sci-fi style with an auto-numbered ID. `announce launch` posts the Nuke Guard 007 launch with 5/25 invite reward buttons.",
         "New Announcements page in the dashboard with a live preview, channel and ping role settings and send history. It can be delegated like any other section.",
+    ]),
+    ("Invite Tracking", [
+        "The bot now tracks which invite each member used: `invites [@user]`, `invitetop`, `inviter @user`. Real invites = joins minus leavers minus fake (accounts under 7 days old).",
+        "Rejoining never double counts. Staff can fix numbers with `invitebonus @user <n>` and switch tracking with `invitetrack on|off`. Needs the Manage Server permission.",
+        "Reaching 5 or 25 invites posts a Reward Unlocked message automatically. The My Invites button now uses these counts. New Invites page in the dashboard.",
     ]),
 ]
 
@@ -6065,11 +6078,14 @@ class RewardsView(discord.ui.View):
 
     @discord.ui.button(label="My Invites", emoji="📨", style=discord.ButtonStyle.secondary, custom_id="ann:mine", row=2)
     async def mine_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            invs = await interaction.guild.invites()
-        except discord.Forbidden:
-            return await interaction.response.send_message("I need **Manage Server** to count invites.", ephemeral=True)
-        total = sum(v.uses or 0 for v in invs if v.inviter and v.inviter.id == interaction.user.id)
+        if inv_cfg(interaction.guild.id)["enabled"]:
+            total = inv_stats(interaction.guild.id, interaction.user.id)["real"]
+        else:
+            try:
+                invs = await interaction.guild.invites()
+            except discord.Forbidden:
+                return await interaction.response.send_message("I need **Manage Server** to count invites.", ephemeral=True)
+            total = sum(v.uses or 0 for v in invs if v.inviter and v.inviter.id == interaction.user.id)
 
         def bar(n, goal):
             f = min(n, goal) * 10 // goal
@@ -6208,6 +6224,256 @@ async def announce_launch(ctx):
         await ctx.message.delete()
     except discord.HTTPException:
         pass
+
+
+# ---------------- invite tracking ----------------
+# Works out which invite each new member used, so invites are counted per person (joins, leaves, fake accounts, bonus).
+# Needs the bot to have Manage Server. Powers ₹invites, ₹invitetop, the reward milestones and the dashboard Invites page.
+INVITE_MILESTONES = (
+    (5, "🔹", "Nuke Guard set up in your server"),
+    (25, "👑", "A custom build bot made for you"),
+)
+INVITE_MIN_ACCOUNT_DAYS = 7     # accounts younger than this when they join count as "fake" (not credited)
+inv_cache = {}                  # guild_id -> {code: (uses, inviter_id, max_uses)}
+inv_locks = defaultdict(asyncio.Lock)
+_inv_save_task = None
+
+
+def inv_cfg(guild_id: int) -> dict:
+    t = gcfg(guild_id).setdefault("invtrack", {})
+    t.setdefault("enabled", True)
+    t.setdefault("by", {})         # member_id -> [inviter_id (0 = unknown), left (0/1), fake (0/1)]
+    t.setdefault("bonus", {})      # inviter_id -> manual +/- adjustment
+    t.setdefault("rewarded", {})   # inviter_id -> milestones already announced
+    t.setdefault("feed", [])       # newest-first: {t, uid, goal}
+    return t
+
+
+def inv_save_soon() -> None:
+    """Debounced save, so a burst of joins doesn't write the config over and over."""
+    global _inv_save_task
+    if _inv_save_task and not _inv_save_task.done():
+        return
+
+    async def _go():
+        await asyncio.sleep(5)
+        save_config()
+    _inv_save_task = asyncio.get_running_loop().create_task(_go())
+
+
+def inv_table(guild_id: int) -> dict:
+    """inviter_id -> [joins, left, fake, real]"""
+    rows = {}
+    for inv, left, fake in inv_cfg(guild_id)["by"].values():
+        if not inv:
+            continue
+        r = rows.setdefault(inv, [0, 0, 0, 0])
+        r[0] += 1
+        r[1] += left
+        r[2] += fake
+        if not left and not fake:
+            r[3] += 1
+    return rows
+
+
+def inv_stats(guild_id: int, uid: int) -> dict:
+    j, l, f, real = inv_table(guild_id).get(uid, [0, 0, 0, 0])
+    b = inv_cfg(guild_id)["bonus"].get(str(uid), 0)
+    return {"joins": j, "left": l, "fake": f, "bonus": b, "real": max(0, real + b)}
+
+
+def inv_leaderboard(guild_id: int, limit: int = 10) -> list:
+    t = inv_cfg(guild_id)
+    ids = set(inv_table(guild_id)) | {int(u) for u in t["bonus"]}
+    rows = [{"uid": u, **inv_stats(guild_id, u)} for u in ids]
+    rows = [r for r in rows if r["real"] or r["joins"]]
+    rows.sort(key=lambda r: (-r["real"], -r["joins"]))
+    return rows[:limit]
+
+
+def inv_bar(n: int, goal: int) -> str:
+    f = min(n, goal) * 10 // goal
+    return "🟩" * f + "⬛" * (10 - f)
+
+
+async def inv_snapshot(guild: discord.Guild):
+    try:
+        invs = await guild.invites()
+    except (discord.Forbidden, discord.HTTPException):
+        return None
+    return {i.code: (i.uses or 0, i.inviter.id if i.inviter else 0, i.max_uses or 0) for i in invs}
+
+
+async def inv_refresh(guild: discord.Guild) -> bool:
+    snap = await inv_snapshot(guild)
+    if snap is None:
+        return False
+    inv_cache[guild.id] = snap
+    return True
+
+
+async def inv_check_milestones(guild: discord.Guild, uid: int) -> None:
+    t = inv_cfg(guild.id)
+    real = inv_stats(guild.id, uid)["real"]
+    done = t["rewarded"].setdefault(str(uid), [])
+    for goal, icon, text in INVITE_MILESTONES:
+        if real < goal or goal in done:
+            continue
+        done.append(goal)
+        t["feed"].insert(0, {"t": time.time(), "uid": uid, "goal": goal})
+        del t["feed"][30:]
+        save_config()
+        ch = guild.get_channel(ann_cfg(guild.id)["channel"] or 0) or get_log_channel(guild)
+        if ch is None:
+            continue
+        e = discord.Embed(
+            title="🎁 REWARD UNLOCKED", color=SCI_GREEN,
+            description=(f"<@{uid}> reached **{goal} invites**.\n\n{icon} **Reward:** {text}\n"
+                         f"Open a ticket or message staff to claim it."))
+        e.set_footer(text=f"{(bot.user.name if bot.user else 'SENTINEL').upper()} // INVITE TRACKER")
+        try:
+            await ch.send(embed=e, allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=uid)]))
+        except discord.HTTPException:
+            pass
+
+
+@bot.listen("on_ready")
+async def inv_on_ready():
+    for g in bot.guilds:
+        if inv_cfg(g.id)["enabled"] and not await inv_refresh(g):
+            logging.info("Invite tracking: no Manage Server in %s", g.id)
+
+
+@bot.listen("on_guild_join")
+async def inv_on_guild_join(guild: discord.Guild):
+    await inv_refresh(guild)
+
+
+@bot.listen("on_invite_create")
+async def inv_on_create(invite: discord.Invite):
+    if invite.guild and invite.guild.id in inv_cache:
+        inv_cache[invite.guild.id][invite.code] = (invite.uses or 0, invite.inviter.id if invite.inviter else 0,
+                                                    invite.max_uses or 0)
+
+
+@bot.listen("on_member_join")
+async def inv_on_join(member: discord.Member):
+    if member.bot:
+        return
+    guild = member.guild
+    t = inv_cfg(guild.id)
+    if not t["enabled"]:
+        return
+    async with inv_locks[guild.id]:
+        old = inv_cache.get(guild.id)
+        new = await inv_snapshot(guild)
+        if new is None:
+            return
+        inv_cache[guild.id] = new
+        key = str(member.id)
+        if key in t["by"]:   # rejoin: same inviter keeps the credit, no double counting
+            t["by"][key][1] = 0
+            inv_save_soon()
+            return
+        inviter = 0
+        if old is not None:   # the first snapshot after a restart can't say who used what
+            used = [c for c, (u, _, _m) in new.items() if u > old.get(c, (0, 0, 0))[0]]
+            gone = [c for c, (u, _, m) in old.items() if c not in new and m and u + 1 >= m]  # last use of a limited invite
+            pick = used[0] if len(used) == 1 else (gone[0] if not used and len(gone) == 1 else None)
+            if pick:
+                inviter = (new.get(pick) or old.get(pick))[1]
+        fake = 1 if (discord.utils.utcnow() - member.created_at).days < INVITE_MIN_ACCOUNT_DAYS else 0
+        t["by"][key] = [inviter, 0, fake]
+        inv_save_soon()
+    if inviter and not fake:
+        await inv_check_milestones(guild, inviter)
+
+
+@bot.listen("on_member_remove")
+async def inv_on_remove(member: discord.Member):
+    rec = inv_cfg(member.guild.id)["by"].get(str(member.id))
+    if rec and not rec[1]:
+        rec[1] = 1
+        inv_save_soon()
+
+
+@bot.command(name="invites", aliases=["inv"], help="Show invite stats.  ₹invites [@user]")
+@commands.guild_only()
+async def invites_cmd(ctx, member: Optional[discord.Member] = None):
+    member = member or ctx.author
+    t = inv_cfg(ctx.guild.id)
+    if not t["enabled"]:
+        return await ctx.send("⚠️ Invite tracking is switched off in this server.")
+    st = inv_stats(ctx.guild.id, member.id)
+    e = discord.Embed(title="📨 INVITE REPORT", color=SCI_CYAN,
+                      description=f"{member.mention}\n```yaml\nREAL INVITES: {st['real']}\n```")
+    e.add_field(name="Joins", value=str(st["joins"]), inline=True)
+    e.add_field(name="Left", value=str(st["left"]), inline=True)
+    e.add_field(name="Fake", value=str(st["fake"]), inline=True)
+    if st["bonus"]:
+        e.add_field(name="Bonus", value=f"{st['bonus']:+d}", inline=True)
+    for goal, icon, text in INVITE_MILESTONES:
+        e.add_field(name=f"{icon} {goal} invites ({min(st['real'], goal)}/{goal})",
+                    value=inv_bar(st["real"], goal) + (f"\n{text}" if st["real"] >= goal else ""), inline=False)
+    rec = t["by"].get(str(member.id))
+    e.set_footer(text="Invited by: " + (f"{ctx.guild.get_member(rec[0]).display_name}" if rec and rec[0] and ctx.guild.get_member(rec[0])
+                                         else ("unknown" if rec else "not tracked")))
+    await ctx.send(embed=e)
+
+
+@bot.command(name="invitetop", aliases=["inviteboard", "ilb"], help="Top inviters.  ₹invitetop")
+@commands.guild_only()
+async def invitetop_cmd(ctx):
+    if not inv_cfg(ctx.guild.id)["enabled"]:
+        return await ctx.send("⚠️ Invite tracking is switched off in this server.")
+    rows = inv_leaderboard(ctx.guild.id, 10)
+    if not rows:
+        return await ctx.send("⚠️ No invites tracked yet. Counting starts from the moment tracking is on.")
+    medals = ["🥇", "🥈", "🥉"]
+    lines = [f"{medals[i] if i < 3 else f'`{i + 1}.`'} <@{r['uid']}> **{r['real']}** "
+             f"· {r['joins']} joined, {r['left']} left, {r['fake']} fake" for i, r in enumerate(rows)]
+    e = discord.Embed(title="🏆 INVITE LEADERBOARD", description="\n".join(lines), color=SCI_AMBER)
+    await ctx.send(embed=e)
+
+
+@bot.command(name="inviter", help="Who invited someone.  ₹inviter [@user]")
+@commands.guild_only()
+async def inviter_cmd(ctx, member: Optional[discord.Member] = None):
+    member = member or ctx.author
+    rec = inv_cfg(ctx.guild.id)["by"].get(str(member.id))
+    if not rec:
+        return await ctx.send(f"⚠️ I have no invite record for **{member.display_name}** (they joined before tracking started).")
+    if not rec[0]:
+        return await ctx.send(f"⚠️ **{member.display_name}** joined with an invite I couldn't identify (vanity link or ambiguous).")
+    await ctx.send(f"📨 **{member.display_name}** was invited by <@{rec[0]}>.")
+
+
+@bot.command(name="invitetrack", help="Switch invite tracking on/off.  ₹invitetrack [on|off]")
+@commands.guild_only()
+@owner_perms(manage_guild=True)
+async def invitetrack_cmd(ctx, state: Optional[str] = None):
+    t = inv_cfg(ctx.guild.id)
+    if state and state.lower() in ("on", "off"):
+        t["enabled"] = state.lower() == "on"
+        save_config()
+        if t["enabled"] and not await inv_refresh(ctx.guild):
+            return await ctx.send("⚠️ Tracking is on, but I need the **Manage Server** permission to see invites.")
+    ok = await inv_refresh(ctx.guild) if t["enabled"] else False
+    await ctx.send(f"{'✅' if t['enabled'] and ok else '⚠️'} Invite tracking is **{'on' if t['enabled'] else 'off'}**"
+                   f"{'' if ok or not t['enabled'] else ' (missing Manage Server)'}. {len(t['by'])} member(s) tracked.")
+
+
+@bot.command(name="invitebonus", help="Add or remove invites manually.  ₹invitebonus @user 5  (negative removes)")
+@commands.guild_only()
+@owner_perms(manage_guild=True)
+async def invitebonus_cmd(ctx, member: discord.Member, amount: int):
+    if not -1000 <= amount <= 1000:
+        return await ctx.send("❌ Pick an amount between -1000 and 1000.")
+    t = inv_cfg(ctx.guild.id)
+    t["bonus"][str(member.id)] = t["bonus"].get(str(member.id), 0) + amount
+    save_config()
+    await ctx.send(f"✅ **{member.display_name}** now has **{inv_stats(ctx.guild.id, member.id)['real']}** invites.")
+    await inv_check_milestones(ctx.guild, member.id)
 
 
 # ---------------- error handling ----------------
