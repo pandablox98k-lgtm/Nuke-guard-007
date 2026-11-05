@@ -233,9 +233,32 @@ lockdown_busy = set()           # guild_ids currently being locked down
 
 
 # ---------------- persistent config ----------------
+_SETLIKE = {"trusted", "mod_roles", "safe_channels"}   # lists whose order means nothing: stored sorted
+
+
+def _tidy(o, key=None):
+    """Copy of the data with dict keys sorted (ids numerically, then names A-Z) and set-like lists sorted."""
+    if isinstance(o, dict):
+        items = [(k, _tidy(v, k)) for k, v in o.items()]
+        try:
+            items.sort(key=lambda kv: (0, int(kv[0]), "") if str(kv[0]).isdigit() else (1, 0, str(kv[0]).lower()))
+        except Exception:
+            pass
+        return dict(items)
+    if isinstance(o, list):
+        out = [_tidy(v) for v in o]
+        if key in _SETLIKE:
+            try:
+                out.sort()
+            except TypeError:
+                pass
+        return out
+    return o
+
+
 def to_py(obj) -> str:
-    """Serialize plain data (dict/list/str/int/float/bool/None) as a Python literal."""
-    return pprint.pformat(obj, width=100, sort_dicts=False)
+    """Serialize plain data (dict/list/str/int/float/bool/None) as a sorted Python literal."""
+    return pprint.pformat(_tidy(obj), width=100, sort_dicts=False)
 
 
 def from_py(raw) -> object:
@@ -277,7 +300,13 @@ storage_ready = asyncio.Event()
 # after every restart by a marker in a channel topic, so nothing needs to survive on the host's disk.
 DATA_GUILD_ID = os.environ.get("DATA_GUILD_ID", "").strip()   # optional override
 DC_MARKER = "[DATACENTRE]"
-DC_CATEGORY = "📦 Guild Data"
+DC_CATEGORY = "📦 Guild Data"           # older layout: all guild channels lived in categories with this name
+DC_CORE = "◤ DATA CENTRE ◢"              # core category: info channel + global data
+DC_PREFIX = "🛰️ "                        # one category per server, named after it: "🛰️ Server Name"
+DC_VAULT = "💾｜data-vault"               # raw data files (inside the server's category)
+DC_OVERVIEW = "📡｜overview"              # live readout card
+DC_LEDGER = "🗂️｜ledger"                  # sorted warnings / quarantine / blacklist / threats
+DC_VIEW_RE = re.compile(r"\[VIEW:(\w+):(\d+)\]")
 DC_GID_RE = re.compile(r"\[GID:(\d+)\]")
 CFG_DC_FILE = "antiraid-config.py"
 
@@ -286,6 +315,10 @@ dc_chan_ids = {}              # guild_id -> channel id in the data centre
 dc_msg_ids = {}               # (guild_id, filename) -> message id
 dc_locks = defaultdict(asyncio.Lock)
 dc_named = set()
+dc_cat_ids = {}               # guild_id -> category id (the guild's sector)
+dc_view_msgs = {}             # (guild_id, "overview"|"ledger"|"index") -> message id
+dc_view_cache = {}            # same key -> what was last written (skip unchanged edits)
+dc_sort_dirty = False
 
 
 def dc_guild():
@@ -331,30 +364,63 @@ def dc_find_channel(gid: int):
     return None
 
 
+def _dc_overwrites(dc: discord.Guild) -> dict:
+    return {
+        dc.default_role: discord.PermissionOverwrite(view_channel=False),
+        dc.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                                           attach_files=True, embed_links=True, manage_messages=True),
+    }
+
+
+def dc_cat_name(name: str, gid: int, dup: bool = False) -> str:
+    """Category name for a guild's sector: '🛰️ Guild Name' (with the id tail only if two guilds share a name)."""
+    base = re.sub(r"\s+", " ", (name or "").strip()) or f"guild {str(gid)[-4:]}"
+    return (f"{DC_PREFIX}{base[:80]} · {str(gid)[-4:]}" if dup else f"{DC_PREFIX}{base}")[:100]
+
+
+def _dc_name(g, uid) -> str:
+    m = g.get_member(int(uid)) if g else None
+    return m.display_name if m else str(uid)
+
+
+async def dc_ensure_core() -> discord.CategoryChannel:
+    dc = dc_guild()
+    cat = next((c for c in dc.categories if c.name == DC_CORE), None)
+    return cat or await dc.create_category(DC_CORE, overwrites=_dc_overwrites(dc), reason="Data centre core")
+
+
+async def dc_guild_category(gid: int) -> discord.CategoryChannel:
+    """The category that holds one guild's sector (named after the guild). Created on first use."""
+    global dc_sort_dirty
+    dc = dc_guild()
+    cat = dc.get_channel(dc_cat_ids.get(gid) or 0)
+    if isinstance(cat, discord.CategoryChannel):
+        return cat
+    vault = dc_find_channel(gid)
+    if vault and vault.category and vault.category.name.startswith(DC_PREFIX):
+        dc_cat_ids[gid] = vault.category.id
+        return vault.category
+    g = bot.get_guild(gid)
+    base = dc_cat_name(g.name if g else str(gid), gid)
+    dup = any(c.name == base for c in dc.categories)
+    cat = await dc.create_category(dc_cat_name(g.name if g else str(gid), gid, dup),
+                                   overwrites=_dc_overwrites(dc), reason="Data centre: new guild sector")
+    dc_cat_ids[gid] = cat.id
+    dc_sort_dirty = True
+    return cat
+
+
 async def dc_create_channel(gid: int):
+    """Create the raw-data channel: the global one lives in the core category, every guild gets its own sector."""
     dc = dc_guild()
     g = bot.get_guild(gid)
-    name = "global-data" if gid == 0 else dc_slug(g.name if g else "", gid)
-    if any(c.name == name for c in dc.text_channels):
-        name = f"{name[:90]}-{str(gid)[-4:]}"
-    # a category holds 50 channels max: use the first one with room, else make a new one
-    cats = sorted((c for c in dc.categories if c.name.startswith(DC_CATEGORY)), key=lambda c: c.name)
-    category = next((c for c in cats if len(c.channels) < 50), None)
-    kwargs = {}
-    if category is None:
-        base = cats[0] if cats else None
-        ow = dict(base.overwrites) if base else {
-            dc.default_role: discord.PermissionOverwrite(view_channel=False),
-            dc.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                               read_message_history=True, attach_files=True,
-                                               manage_messages=True),
-        }
-        category = await dc.create_category(
-            DC_CATEGORY if not cats else f"{DC_CATEGORY} {len(cats) + 1}", overwrites=ow, reason="Data centre")
-    kwargs["overwrites"] = dict(category.overwrites)
+    if gid == 0:
+        category, name, label = await dc_ensure_core(), "global-data", "bot-wide (global blacklist)"
+    else:
+        category, name, label = await dc_guild_category(gid), DC_VAULT, (g.name if g else gid)
     ch = await dc.create_text_channel(
-        name, category=category, topic=f"[GID:{gid}] Bot data for {'bot-wide (global blacklist)' if gid == 0 else (g.name if g else gid)}"[:1000],
-        reason="Data centre: new guild", **kwargs)
+        name, category=category, topic=f"[GID:{gid}] Bot data for {label}"[:1000],
+        overwrites=dict(category.overwrites), reason="Data centre: new guild")
     dc_chan_ids[gid] = ch.id
     return ch
 
@@ -386,21 +452,67 @@ async def dc_read(gid: int, filename: str):
     return from_py(await att.read())
 
 
+async def dc_adopt(gid: int, ch: discord.TextChannel) -> None:
+    """Move a channel made by an older layout into its guild's own category and tidy its name."""
+    if gid == 0:
+        core = await dc_ensure_core()
+        if ch.category_id != core.id:
+            await ch.edit(category=core, sync_permissions=True)
+        return
+    cat = await dc_guild_category(gid)
+    if ch.category_id != cat.id or ch.name != DC_VAULT:
+        await ch.edit(name=DC_VAULT, category=cat, sync_permissions=True)
+
+
+async def dc_ensure_views(gid: int, cat: discord.CategoryChannel) -> None:
+    have = set()
+    for c in cat.text_channels:
+        m = DC_VIEW_RE.search(c.topic or "")
+        if m and int(m.group(2)) == gid:
+            have.add(m.group(1))
+    for kind, name, what in (("overview", DC_OVERVIEW, "Live readout of this server's protection and registry"),
+                             ("ledger", DC_LEDGER, "Sorted ledger: warnings, quarantine, blacklist, threats")):
+        if kind not in have:
+            await cat.guild.create_text_channel(
+                name, category=cat, overwrites=dict(cat.overwrites),
+                topic=f"[VIEW:{kind}:{gid}] {what}. Written by the bot, read-only for humans.",
+                reason="Data centre: guild sector")
+
+
+async def dc_sync_layout(gid: int, ch: discord.TextChannel) -> None:
+    """Make a guild's sector match the current layout: own category named after the guild, vault, overview, ledger."""
+    global dc_sort_dirty
+    if gid == 0:
+        return await dc_adopt(0, ch)
+    g = bot.get_guild(gid)
+    if not g:
+        return
+    await dc_adopt(gid, ch)
+    cat = await dc_guild_category(gid)
+    if cat.name not in (dc_cat_name(g.name, gid), dc_cat_name(g.name, gid, True)):
+        await cat.edit(name=dc_cat_name(g.name, gid))
+        dc_sort_dirty = True
+    topic = f"[GID:{gid}] Bot data for {g.name}"[:1000]
+    ch = dc_find_channel(gid) or ch
+    if ch.topic != topic:
+        await ch.edit(topic=topic)
+    await dc_ensure_views(gid, cat)
+
+
 async def dc_write(gid: int, filename: str, payload: str) -> bool:
+    global dc_sort_dirty
     dc = dc_guild()
     if not dc or gid == dc_guild_id:
         return False
     async with dc_locks[gid]:
         ch = dc_find_channel(gid) or await dc_create_channel(gid)
-        g = bot.get_guild(gid)
-        if g and gid not in dc_named:  # keep the channel name in step with the guild name
+        if gid not in dc_named:  # once per run: keep the sector's layout and names in step with the guild
             dc_named.add(gid)
-            want = dc_slug(g.name, gid)
-            if ch.name not in (want, f"{want[:90]}-{str(gid)[-4:]}"):
-                try:
-                    await ch.edit(name=want, topic=f"[GID:{gid}] Bot data for {g.name}"[:1000])
-                except discord.HTTPException:
-                    pass
+            try:
+                await dc_sync_layout(gid, ch)
+                ch = dc_find_channel(gid) or ch
+            except Exception:
+                logging.exception("Data centre layout sync failed for guild %s", gid)
 
         def make_file():
             return discord.File(io.BytesIO(payload.encode("utf-8")), filename=filename)
@@ -416,6 +528,188 @@ async def dc_write(gid: int, filename: str, payload: str) -> bool:
             except discord.HTTPException:
                 pass
         return True
+
+
+# ---- live views: overview card + sorted ledger, one pair per guild sector ----
+def dc_overview_embed(gid: int) -> discord.Embed:
+    g = bot.get_guild(gid)
+    c = gcfg(gid)
+    nd = _cache.get(gid) or {}
+    name = g.name if g else str(gid)
+    e = discord.Embed(title=f"◤ SECTOR // {name.upper()} ◢"[:256], color=SCI_CYAN, timestamp=discord.utils.utcnow())
+    e.description = ("```\n> LINK     : ONLINE\n"
+                     f"> SECTOR   : {gid}\n> MEMBERS  : {g.member_count if g else '?'}\n"
+                     f"> OWNER    : {_dc_name(g, g.owner_id) if g else '?'}\n```")
+    nuke = "—" if not nd else ("ON" if nd.get("enabled") else "OFF")
+    e.add_field(name="◈ PROTECTION", inline=True, value="\n".join([
+        f"▸ Anti-raid ⟶ **{'ARMED' if c['enabled'] else 'OFF'}**",
+        f"▸ Nuke Guard ⟶ **{nuke}**",
+        f"▸ Lockdown ⟶ **{str(len(c['locked'])) + ' channel(s)' if c['locked'] else 'none'}**",
+        f"▸ Verification ⟶ **{'ON' if c['verify'].get('enabled') else 'OFF'}**"]))
+    e.add_field(name="◈ REGISTRY", inline=True, value="\n".join([
+        f"▸ Warned ⟶ **{sum(1 for w in c['warns'].values() if w)}**",
+        f"▸ Quarantined ⟶ **{len(c['quarantined'])}**",
+        f"▸ Blacklisted ⟶ **{len(c['blacklist'])}**",
+        f"▸ Trusted ⟶ **{len(c['trusted'])}**"]))
+    if nd:
+        e.add_field(name="◈ NUKE GUARD", inline=True, value="\n".join([
+            f"▸ Whitelisted ⟶ **{len(nd.get('whitelist', {}))}**",
+            f"▸ Incidents ⟶ **{len(nd.get('incidents', []))}**",
+            f"▸ Snapshots ⟶ **{len(nd.get('snapshots', []))}**"]))
+    if g and g.icon:
+        e.set_thumbnail(url=g.icon.url)
+    e.set_footer(text="LIVE READOUT · refreshed on every save")
+    return e
+
+
+def dc_ledger_text(gid: int) -> str:
+    g = bot.get_guild(gid)
+    c = gcfg(gid)
+    nm = lambda u: _dc_name(g, u)
+    out = [f"LEDGER // {g.name if g else gid}  [{gid}]", "Sorted automatically, refreshed on every save.", ""]
+
+    def section(title, rows):
+        out.append(f"== {title} ({len(rows)}) " + "=" * max(4, 52 - len(title)))
+        out.extend(rows or ["  (none)"])
+        out.append("")
+
+    warns = sorted(((u, w) for u, w in c["warns"].items() if w), key=lambda t: (-len(t[1]), nm(t[0]).lower()))
+    section("WARNINGS · most first",
+            [f"  {nm(u)[:24]:<24} {u:<20} x{len(w)}  last: {str(w[-1].get('reason', ''))[:70]}" for u, w in warns])
+    section("QUARANTINED · by name",
+            [f"  {nm(u)[:24]:<24} {u}" for u in sorted(c["quarantined"], key=lambda u: nm(u).lower())])
+    bl = sorted(c["blacklist"].items(), key=lambda kv: kv[1].get("ts", 0))
+    section("BLACKLIST · oldest first",
+            [f"  {str(e.get('display') or e.get('name') or u)[:24]:<24} {u:<20} {str(e.get('reason', ''))[:70]}"
+             for u, e in bl])
+    section("TRUSTED · by name",
+            [f"  {nm(u)[:24]:<24} {u}" for u in sorted(c["trusted"], key=lambda u: nm(u).lower())])
+    section("DASHBOARD DELEGATES · by name",
+            [f"  {nm(u)[:24]:<24} {u:<20} " + ", ".join(f"{k}:{v}" for k, v in sorted(s.items()))
+             for u, s in sorted(c["dash_access"].items(), key=lambda kv: nm(kv[0]).lower())])
+    section("THREAT HISTORY · newest first",
+            [f"  {time.strftime('%Y-%m-%d %H:%M', time.gmtime(h.get('t', 0)))} UTC  {str(h.get('title', ''))[:60]}"
+             for h in c["history"][:50]])
+    return "\n".join(out)
+
+
+def dc_view_channel(gid: int, kind: str):
+    cat = bot.get_channel(dc_cat_ids.get(gid) or 0)
+    if not isinstance(cat, discord.CategoryChannel):
+        return None
+    tag = f"[VIEW:{kind}:{gid}]"
+    return next((c for c in cat.text_channels if c.topic and tag in c.topic), None)
+
+
+async def _dc_put(ch, gid: int, kind: str, *, embed=None, text=None) -> None:
+    """Edit the bot's one message in a view channel in place (send + pin it the first time)."""
+    key = (gid, kind)
+    msg = None
+    if key in dc_view_msgs:
+        try:
+            msg = await ch.fetch_message(dc_view_msgs[key])
+        except discord.NotFound:
+            dc_view_msgs.pop(key, None)
+    if msg is None:
+        async for m in ch.history(limit=15):
+            if m.author.id == bot.user.id and (text is not None) == bool(m.attachments):
+                msg = m
+                break
+    kwargs = {}
+    if embed is not None:
+        kwargs["embed"] = embed
+    if text is not None:
+        kwargs["content"] = "🗂️ **LEDGER** · sorted · refreshed on every save"
+        f = discord.File(io.BytesIO(text.encode("utf-8")), filename="ledger.txt")
+        kwargs["attachments" if msg else "file"] = [f] if msg else f
+    if msg:
+        await msg.edit(**kwargs)
+    else:
+        msg = await ch.send(**kwargs)
+        try:
+            await msg.pin()
+        except discord.HTTPException:
+            pass
+    dc_view_msgs[key] = msg.id
+
+
+async def dc_publish_views(gid: int) -> None:
+    """Refresh a guild sector's overview + ledger (skipped when nothing changed)."""
+    import json
+    if not dc_active() or gid in (0, dc_guild_id) or not bot.get_guild(gid):
+        return
+    ov, lg = dc_view_channel(gid, "overview"), dc_view_channel(gid, "ledger")
+    if ov:
+        e = dc_overview_embed(gid)
+        sig = json.dumps({k: v for k, v in e.to_dict().items() if k != "timestamp"}, sort_keys=True)
+        if dc_view_cache.get((gid, "overview")) != sig:
+            await _dc_put(ov, gid, "overview", embed=e)
+            dc_view_cache[(gid, "overview")] = sig
+    if lg:
+        text = dc_ledger_text(gid)
+        if dc_view_cache.get((gid, "ledger")) != text:
+            await _dc_put(lg, gid, "ledger", text=text)
+            dc_view_cache[(gid, "ledger")] = text
+
+
+async def dc_sort() -> None:
+    """Keep the data centre tidy: core category first, then every guild sector A to Z."""
+    global dc_sort_dirty
+    dc_sort_dirty = False
+    dc = dc_guild()
+    if not dc:
+        return
+    want = [c for c in dc.categories if c.name == DC_CORE or c.name.startswith(DC_PREFIX)]
+    want.sort(key=lambda c: (c.name != DC_CORE, c.name.lower()))
+    if [c for c in dc.categories if c in want] == want and dc.categories[:len(want)] == want:
+        return
+    for c in reversed(want):
+        try:
+            await c.move(beginning=True)
+            await asyncio.sleep(0.4)
+        except discord.HTTPException:
+            break
+
+
+async def dc_publish_index() -> None:
+    """The info channel's sector index: every guild, A to Z."""
+    dc = dc_guild()
+    info = next((c for c in dc.text_channels if c.topic and DC_MARKER in c.topic), None) if dc else None
+    if not info:
+        return
+    rows = sorted((g for g in bot.guilds if g.id != dc_guild_id), key=lambda g: g.name.lower())
+    body = "\n".join(f"`{i:02d}` 🛰️ **{g.name}** · {g.member_count} members" for i, g in enumerate(rows, 1)) \
+        or "No sectors yet."
+    if len(body) > 3800:
+        body = body[:3800].rsplit("\n", 1)[0] + "\n…and more"
+    e = discord.Embed(title="◤ DATA CENTRE // SECTOR INDEX ◢", description=body, color=SCI_CYAN,
+                      timestamp=discord.utils.utcnow())
+    e.add_field(name="◈ EVERY SECTOR HAS", inline=False,
+                value=f"`{DC_OVERVIEW}` live readout\n`{DC_VAULT}` raw data (do not edit)\n"
+                      f"`{DC_LEDGER}` sorted warnings, quarantine, blacklist and threats")
+    e.set_footer(text=f"{len(rows)} SECTOR(S) ONLINE")
+    await _dc_put(info, 0, "index", embed=e)
+
+
+async def dc_upgrade_layout() -> None:
+    """After a restart: move older-layout channels into their guild's category and refresh the live views."""
+    await asyncio.sleep(3)
+    for gid in sorted(dc_chan_ids):
+        try:
+            async with dc_locks[gid]:
+                ch = dc_find_channel(gid)
+                if ch and gid not in dc_named:
+                    dc_named.add(gid)
+                    await dc_sync_layout(gid, ch)
+            await dc_publish_views(gid)
+        except Exception:
+            logging.exception("Data centre upgrade failed for guild %s", gid)
+        await asyncio.sleep(0.5)
+    try:
+        await dc_sort()
+        await dc_publish_index()
+    except Exception:
+        logging.exception("Data centre sort/index failed")
 
 
 async def _legacy_write(gid: str, payload: str) -> None:
@@ -453,6 +747,18 @@ async def _write_storage():
                 saved_cache[gid] = payload
             except discord.HTTPException:
                 logging.exception("Storage save failed for guild %s (will retry on next change)", gid)
+                continue
+            if dc_active():
+                try:
+                    await dc_publish_views(int(gid))
+                except Exception:
+                    logging.exception("Data centre views failed for guild %s", gid)
+        if dc_active() and dc_sort_dirty:
+            try:
+                await dc_sort()
+                await dc_publish_index()
+            except Exception:
+                logging.exception("Data centre sort failed")
 
 
 def save_config():
@@ -481,6 +787,8 @@ async def init_storage():
                 continue
             gid = m.group(1)
             dc_chan_ids[int(gid)] = ch.id
+            if ch.category and ch.category.name.startswith(DC_PREFIX):
+                dc_cat_ids[int(gid)] = ch.category_id
             data = await dc_read(int(gid), CFG_DC_FILE)
             if data is not None:
                 cfg[gid] = data
@@ -510,6 +818,8 @@ async def init_storage():
         logging.warning("No data centre set - using local config.py (lost on hosts with a wiped disk). "
                         "Run /set data centre inside your data server.")
     logging.info("Loaded settings for %s server(s)", loaded)
+    if dc_active():  # move older-layout channels into their server's category + refresh the live views
+        asyncio.get_running_loop().create_task(dc_upgrade_layout())
 
 
 cfg = load_config()
@@ -2719,6 +3029,8 @@ def help_pages(p: str):
 
 
 SECURE_MODULES = {"Anti-Raid", "Auto-Mod", "Security Anti-Nuke"}
+HELP_COLORS = [0x00E5FF, 0x38BDF8, 0xFF4D7A, 0xFFC24A, 0xB44CFF, 0x39FFA0, 0xFF8A3D,
+               0x2DD4BF, 0x818CF8, 0xF472B6, 0x4ADE80, 0xFB7185, 0xFACC15, 0x22D3EE]
 
 
 def _help_line(p: str, usage: str, desc: str) -> str:
@@ -2726,37 +3038,94 @@ def _help_line(p: str, usage: str, desc: str) -> str:
     return f"▸ `{cmd}` ⟶ {desc}"
 
 
+def _hbar(n: int, total: int, width: int = 14) -> str:
+    k = max(1, round(width * (n + 1) / total)) if total else width
+    return "▰" * k + "▱" * (width - k)
+
+
+def help_boot_embed(step: int) -> discord.Embed:
+    """Three quick frames shown while the Help Centre 'boots'."""
+    pct = (25, 60, 100)[min(step, 2)]
+    msgs = ("linking command database", "indexing modules", "interface ready")
+    return discord.Embed(
+        title="◤ HELP CENTRE ◢", color=discord.Color(HELP_COLORS[step % len(HELP_COLORS)]),
+        description=f"```\n> BOOTING…\n> {msgs[min(step, 2)]}\n> {'▰' * (pct // 10)}{'▱' * (10 - pct // 10)} {pct}%\n```")
+
+
 def help_embed(idx: int, p: str) -> discord.Embed:
     pages = help_pages(p)
     emoji, title, rows = pages[idx]
     name = (bot.user.name if bot.user else "Help").upper()
     total = sum(len(r) for _, _, r in pages)
+    color = discord.Color(HELP_COLORS[idx % len(HELP_COLORS)])
     if idx == 0:
-        mods = "\n".join(f"[{i:02d}] {t.upper().ljust(14, '·')} {len(r):>2}" for i, (e_, t, r) in enumerate(pages))
+        top = max(len(r) for _, _, r in pages)
+        mods = "\n".join(f"[{i:02d}] {t.upper()[:16].ljust(16, '·')} {'▰' * max(1, round(8 * len(r) / top))}"
+                         f"{'▱' * (8 - max(1, round(8 * len(r) / top)))} {len(r):>2}"
+                         for i, (e_, t, r) in enumerate(pages))
         e = discord.Embed(
-            title=f"◤ {name} // COMMAND MATRIX ◢",
+            title=f"◤ {name} // HELP CENTRE ◢",
             description=(f"```\n> SYSTEM ONLINE\n> PREFIX   : {p}  (slash commands too)\n"
                          f"> MODULES  : {len(pages)}\n> COMMANDS : {total}\n```"
-                         f"**◈ MODULES**\n```\n{mods}\n```"
-                         f"Use the selector or **PREV / NEXT** to switch modules.\n"
-                         f"Scan for a command: `{p}help mute someone`"),
-            color=SCI_CYAN,
-        )
-        e.add_field(name="◈ MODULE 00 // CORE", value="\n".join(_help_line(p, u, d) for u, d in rows), inline=False)
+                         f"**◈ MODULES**\n```\n{mods}\n```"), color=color)
+        e.add_field(name="◈ QUICK START", inline=False, value="\n".join([
+            f"▸ Pick a module with the **selector** below, or use **PREV / NEXT**",
+            f"▸ Press **SEARCH** or type `{p}help mute someone` to scan for a command",
+            f"▸ `{p}help <command>` shows one command in detail"]))
+        e.add_field(name="◈ MODULE 00 // CORE", inline=False,
+                    value="\n".join(_help_line(p, u, d) for u, d in rows))
+        if bot.user:
+            e.set_thumbnail(url=bot.user.display_avatar.url)
     else:
-        lock = "🔐 **Server owner & bot owner only**\n" if title in SECURE_MODULES else ""
-        e = discord.Embed(
-            title=f"◈ MODULE {idx:02d} // {title.upper()}",
-            description=lock + "\n".join(_help_line(p, u, d) for u, d in rows),
-            color=SCI_CYAN,
-        )
-    e.set_footer(text=f"{name} // MODULE {idx:02d}/{len(pages) - 1:02d} · {len(rows)} COMMANDS")
+        lock = "🔐 **Server owner & bot owner only**\n\n" if title in SECURE_MODULES else ""
+        e = discord.Embed(title=f"{emoji} MODULE {idx:02d} // {title.upper()}",
+                          description=lock + "\n".join(_help_line(p, u, d) for u, d in rows), color=color)
+    e.set_footer(text=f"{_hbar(idx, len(pages))}  {idx:02d}/{len(pages) - 1:02d} · {len(rows)} COMMANDS")
     return e
 
 
+HELP_STOP = {"how", "do", "i", "to", "a", "an", "the", "someone", "me", "can", "you", "my", "is", "of", "on"}
+
+
+def help_search_lines(p: str, query: str) -> list:
+    q = query.strip()
+    if q.lower().startswith(p.lower()):
+        q = q[len(p):]
+    terms = [t for t in re.findall(r"\w+", q.lower()) if t not in HELP_STOP]
+    scored = []
+    for emoji, title, rows in help_pages(p):
+        for usage, desc in rows:
+            hay = f"{usage} {desc} {title}".lower()
+            score = sum(1 for t in terms if t in hay or (len(t) > 3 and t[:4] in hay))
+            if score:
+                scored.append((score, _help_line(p, usage, desc)))
+    scored.sort(key=lambda x: -x[0])
+    return [line for _, line in scored[:8]]
+
+
+def help_search_embed(p: str, query: str) -> discord.Embed:
+    lines = help_search_lines(p, query)
+    if not lines:
+        return discord.Embed(title=f"◈ NO SIGNAL // “{query[:60]}”", color=SCI_AMBER,
+                             description=f"Nothing matched. Try other words, or press **HOME** to browse every module.")
+    return discord.Embed(title=f"◈ SCAN RESULTS // “{query[:60]}”", description="\n".join(lines), color=SCI_GREEN)
+
+
+class HelpSearchModal(discord.ui.Modal, title="⟡ SCAN THE COMMAND DATABASE"):
+    query = discord.ui.TextInput(label="What do you want to do?", placeholder="mute someone, lock a channel, warn…",
+                                 max_length=60)
+
+    def __init__(self, view: "HelpView"):
+        super().__init__()
+        self.hv = view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(embed=help_search_embed(self.hv.prefix, str(self.query)), view=self.hv)
+
+
 class HelpView(discord.ui.View):
-    def __init__(self, author_id: int, prefix: str):
-        super().__init__(timeout=180)
+    def __init__(self, author_id: int, prefix: str, dash_url: Optional[str] = None):
+        super().__init__(timeout=240)
         self.author_id = author_id
         self.prefix = prefix
         self.idx = 0
@@ -2764,22 +3133,26 @@ class HelpView(discord.ui.View):
         pages = help_pages(prefix)
         self.select = discord.ui.Select(
             placeholder="⟡ SELECT MODULE…",
-            options=[discord.SelectOption(label=t, value=str(i), emoji=e, description=("🔐 owners only · " if t in SECURE_MODULES else "") + f"{len(r)} commands")
+            options=[discord.SelectOption(label=t, value=str(i), emoji=e,
+                                          description=("🔐 owners only · " if t in SECURE_MODULES else "") + f"{len(r)} commands")
                      for i, (e, t, r) in enumerate(pages)],
             row=0,
         )
         self.select.callback = self.on_select
         self.add_item(self.select)
+        if dash_url:
+            self.add_item(discord.ui.Button(label="DASHBOARD", emoji="🛰️", url=dash_url, row=2))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
-            await interaction.response.send_message("That menu isn't yours — run the help command yourself.",
+            await interaction.response.send_message("That menu isn't yours. Run the help command yourself.",
                                                     ephemeral=True)
             return False
         return True
 
     async def _go(self, interaction: discord.Interaction, idx: int):
         self.idx = idx % len(help_pages(self.prefix))
+        self.select.placeholder = f"⟡ MODULE {self.idx:02d} · {help_pages(self.prefix)[self.idx][1].upper()}"
         await interaction.response.edit_message(embed=help_embed(self.idx, self.prefix), view=self)
 
     async def on_select(self, interaction: discord.Interaction):
@@ -2789,7 +3162,7 @@ class HelpView(discord.ui.View):
     async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._go(interaction, self.idx - 1)
 
-    @discord.ui.button(label="⌂ HOME", style=discord.ButtonStyle.primary, row=1)
+    @discord.ui.button(label="HOME", emoji="🏠", style=discord.ButtonStyle.primary, row=1)
     async def home_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._go(interaction, 0)
 
@@ -2797,9 +3170,23 @@ class HelpView(discord.ui.View):
     async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._go(interaction, self.idx + 1)
 
+    @discord.ui.button(label="SEARCH", emoji="🔍", style=discord.ButtonStyle.success, row=1)
+    async def search_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(HelpSearchModal(self))
+
+    @discord.ui.button(label="CLOSE", emoji="✖️", style=discord.ButtonStyle.danger, row=1)
+    async def close_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.defer()
+        try:
+            await interaction.delete_original_response()
+        except discord.HTTPException:
+            pass
+
     async def on_timeout(self):
         for item in self.children:
-            item.disabled = True
+            if not isinstance(item, discord.ui.Button) or item.url is None:
+                item.disabled = True
         if self.message:
             try:
                 await self.message.edit(view=self)
@@ -2807,10 +3194,7 @@ class HelpView(discord.ui.View):
                 pass
 
 
-HELP_STOP = {"how", "do", "i", "to", "a", "an", "the", "someone", "me", "can", "you", "my", "is", "of", "on"}
-
-
-@bot.hybrid_command(name="help", description="Browse every command, or search (help mute someone)")
+@bot.hybrid_command(name="help", description="Open the Help Centre, or search (help mute someone)")
 async def help_cmd(ctx, *, query: Optional[str] = None):
     p = px(ctx)
     if query:
@@ -2826,22 +3210,21 @@ async def help_cmd(ctx, *, query: Optional[str] = None):
             if cmd.aliases:
                 e.add_field(name="Aliases", value=" ".join(f"`{p}{a}`" for a in cmd.aliases))
             return await ctx.send(embed=e)
-        terms = [t for t in re.findall(r"\w+", q) if t not in HELP_STOP]
-        scored = []
-        for emoji, title, rows in help_pages(p):
-            for usage, desc in rows:
-                hay = f"{usage} {desc} {title}".lower()
-                score = sum(1 for t in terms if t in hay or (len(t) > 3 and t[:4] in hay))
-                if score:
-                    scored.append((score, _help_line(p, usage, desc)))
-        scored.sort(key=lambda x: -x[0])
-        if not scored:
-            return await ctx.send(f"⚠️ NO SIGNAL for **{query[:80]}**. Try `{p}help` to browse every module.")
-        return await ctx.send(embed=discord.Embed(
-            title=f"◈ SCAN RESULTS // “{query[:60]}”",
-            description="\n".join(line for _, line in scored[:6]), color=SCI_CYAN))
-    view = HelpView(ctx.author.id, p)
-    view.message = await ctx.send(embed=help_embed(0, p), view=view)
+        return await ctx.send(embed=help_search_embed(p, query))
+    dash_url = None
+    if ctx.guild and dashboard.BASE and dashboard.SECRET and dashboard.CLIENT_SECRET:
+        dash_url = f"{dashboard.BASE}/dashboard#{ctx.guild.id}/help"
+    view = HelpView(ctx.author.id, p, dash_url)
+    msg = await ctx.send(embed=help_boot_embed(0))
+    try:
+        for step in (1, 2):  # short boot animation, then the real menu
+            await asyncio.sleep(0.45)
+            await msg.edit(embed=help_boot_embed(step))
+        await asyncio.sleep(0.45)
+        await msg.edit(embed=help_embed(0, p), view=view)
+    except discord.HTTPException:
+        pass
+    view.message = msg
 
 
 # ---------------- /whatsnew (changelog, oldest -> newest) ----------------
@@ -4022,10 +4405,29 @@ async def _bl_scan_all():
 
 @bot.event
 async def on_guild_join(guild: discord.Guild):
+    if dc_active():  # a new server gets its own sector straight away
+        gcfg(guild.id)
+        save_config()
     try:
         await bl_enforce(guild)
     except Exception:
         logging.exception("Blacklist scan failed for new guild %s", guild.id)
+
+
+@bot.listen("on_guild_update")
+async def _dc_guild_renamed(before: discord.Guild, after: discord.Guild):
+    """Keep the data centre category named after the server."""
+    if before.name == after.name or not dc_active():
+        return
+    ch = dc_find_channel(after.id)
+    if not ch:
+        return
+    try:
+        async with dc_locks[after.id]:
+            await dc_sync_layout(after.id, ch)
+        await dc_sort()
+    except Exception:
+        logging.exception("Data centre rename failed for guild %s", after.id)
 
 
 def _bl_lines(store: dict, limit: int = 20) -> str:
@@ -4167,26 +4569,40 @@ async def gblacklist_remove(ctx, user: discord.User):
 
 
 # ---------------- data centre (bot owner only) ----------------
-async def setup_data_centre(guild: discord.Guild):
-    """Turn `guild` into the data centre and copy every server's data into it. Returns (ok, failed)."""
-    global dc_guild_id
+def _dc_bar(done: int, total: int, width: int = 18) -> str:
+    n = width if not total else int(width * done / total)
+    return "▰" * n + "▱" * (width - n)
+
+
+def dc_boot_embed(stage: int, done: int = 0, total: int = 0, current: str = "") -> discord.Embed:
+    """Progress card shown while /set data centre runs. stage: 0 core, 1 sectors, 2 index."""
+    mark = lambda i: "✔" if stage > i else ("▸" if stage == i else "·")
+    sect = f"{_dc_bar(done, total)} {done}/{total}" if stage >= 1 else "standing by"
+    index = "sorting A→Z" if stage == 2 else ("done" if stage > 2 else "waiting")
+    e = discord.Embed(title="◤ DATA CENTRE // BOOT SEQUENCE ◢", color=SCI_CYAN)
+    e.description = ("```\n"
+                     f"[{mark(0)}] CORE ......... {'ONLINE' if stage > 0 else 'initialising'}\n"
+                     f"[{mark(1)}] SECTORS ...... {sect}\n"
+                     f"[{mark(2)}] INDEX ........ {index}\n"
+                     "```" + (f"`NOW` 🛰️ **{current}**" if current else ""))
+    e.set_footer(text="Keep this server open while the sequence runs.")
+    return e
+
+
+async def setup_data_centre(guild: discord.Guild, progress=None):
+    """Turn `guild` into the data centre: a core category plus one sorted sector (category) per server.
+    Returns (ok, failed). progress(stage, done, total, current) is awaited as it goes."""
+    global dc_guild_id, dc_sort_dirty
     prev = dc_guild()
-    ow = {
-        guild.default_role: discord.PermissionOverwrite(view_channel=False),
-        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
-                                              attach_files=True, manage_messages=True),
-    }
-    cat = next((c for c in guild.categories if c.name.startswith(DC_CATEGORY)), None)
-    if not cat:
-        cat = await guild.create_category(DC_CATEGORY, overwrites=ow, reason="Data centre setup")
+    core = next((c for c in guild.categories if c.name == DC_CORE), None) or await guild.create_category(
+        DC_CORE, overwrites=_dc_overwrites(guild), reason="Data centre setup")
     info = next((c for c in guild.text_channels if c.topic and DC_MARKER in c.topic), None)
     if not info:
         info = await guild.create_text_channel(
-            "data-centre-info", category=cat, reason="Data centre setup",
-            topic=f"{DC_MARKER} The bot stores each server's data in its own channel here. Do not delete.")
-        await info.send("📦 **Data centre.** Each server the bot is in gets its own channel here "
-                        "(named after the server). Don't rename, delete or share these channels — they hold "
-                        "moderation data, whitelists and backups.")
+            "data-centre-info", category=core, overwrites=dict(core.overwrites), reason="Data centre setup",
+            topic=f"{DC_MARKER} Every server the bot is in gets its own sector (category) here. Do not delete.")
+    elif info.category_id != core.id:
+        await info.edit(category=core, sync_permissions=True)
     if prev and prev.id != guild.id:  # retire the old marker so discovery finds only the new one
         for c in prev.text_channels:
             if c.topic and DC_MARKER in c.topic:
@@ -4195,14 +4611,15 @@ async def setup_data_centre(guild: discord.Guild):
                 except discord.HTTPException:
                     pass
     dc_guild_id = guild.id
-    dc_chan_ids.clear()
-    dc_msg_ids.clear()
+    for d in (dc_chan_ids, dc_msg_ids, dc_cat_ids, dc_view_msgs, dc_view_cache, saved_cache):
+        d.clear()
     dc_named.clear()
-    saved_cache.clear()
+    targets = sorted((g for g in bot.guilds if g.id != guild.id), key=lambda g: g.name.lower())
+    total = len(targets)
     ok = failed = 0
-    for g in list(bot.guilds):
-        if g.id == guild.id:
-            continue
+    for i, g in enumerate(targets):
+        if progress:
+            await progress(1, i, total, g.name)
         try:
             await _load(g.id)       # pulls data from the old storage if needed
             gcfg(g.id)
@@ -4211,24 +4628,64 @@ async def setup_data_centre(guild: discord.Guild):
             payload = to_py(cfg[str(g.id)])
             await dc_write(g.id, CFG_DC_FILE, payload)
             saved_cache[str(g.id)] = payload
+            await dc_publish_views(g.id)
             ok += 1
         except Exception:
             logging.exception("Data centre copy failed for guild %s", g.id)
             failed += 1
+    if progress:
+        await progress(1, total, total, "")
+        await progress(2, total, total, "")
+    await dc_sort()
+    await dc_publish_index()
+    for c in list(guild.categories):  # older layout: leave no empty "📦 Guild Data" behind
+        if c.name.startswith(DC_CATEGORY) and not c.channels:
+            try:
+                await c.delete(reason="Data centre: legacy category is empty")
+            except discord.HTTPException:
+                pass
     return ok, failed
 
 
-async def _data_centre_flow(guild: discord.Guild) -> str:
+async def _data_centre_flow(guild: discord.Guild, update) -> discord.Embed:
     me = guild.me.guild_permissions
     if not (me.administrator or (me.manage_channels and me.manage_roles)):
-        return "❌ I need **Administrator** (or Manage Channels + Manage Roles) in this server first."
+        return discord.Embed(title="◢ ACCESS DENIED ◣", color=SCI_RED,
+                             description="I need **Administrator** (or Manage Channels + Manage Roles) in this server first.")
+    last = [0.0]
+
+    async def progress(stage, done, total, current):
+        now = time.monotonic()
+        if stage == 1 and done < total and now - last[0] < 1.2:
+            return  # keep to Discord's edit rate limit
+        last[0] = now
+        try:
+            await update(dc_boot_embed(stage, done, total, current))
+        except discord.HTTPException:
+            pass
+
+    await progress(0, 0, 0, "")
     try:
-        ok, failed = await setup_data_centre(guild)
+        ok, failed = await setup_data_centre(guild, progress)
     except discord.HTTPException as e:
-        return f"❌ Setup failed: {e}"
-    extra = f"\n⚠️ {failed} server(s) failed — check the logs and run this again." if failed else ""
-    return (f"✅ **{guild.name}** is now the data centre. {ok} server(s) have their own channel here "
-            f"(new servers get one automatically).{extra}\nKeep this server private — only you should be in it.")
+        return discord.Embed(title="◢ BOOT FAILED ◣", description=f"{e}", color=SCI_RED)
+    names = sorted((g.name for g in bot.guilds if g.id != guild.id), key=str.lower)
+    sectors = "\n".join(f"`{i:02d}` 🛰️ {n}" for i, n in enumerate(names[:15], 1))
+    if len(names) > 15:
+        sectors += f"\n…and {len(names) - 15} more"
+    e = discord.Embed(title="◤ DATA CENTRE // ONLINE ◢", color=SCI_GREEN,
+                      description=("```\n> CORE     : ONLINE\n"
+                                   f"> SECTORS  : {ok} ONLINE{f' · {failed} FAILED' if failed else ''}\n"
+                                   f"> SORT     : A→Z\n> SERVER   : {guild.name}\n```"))
+    e.add_field(name="◈ SECTOR MAP", inline=False,
+                value=sectors or "No other servers yet. New ones get a sector automatically.")
+    e.add_field(name="◈ EVERY SECTOR HAS", inline=False,
+                value=f"`{DC_OVERVIEW}` · `{DC_VAULT}` · `{DC_LEDGER}`")
+    if failed:
+        e.add_field(name="⚠️ ATTENTION", value=f"{failed} server(s) failed. Check the logs and run this again.",
+                    inline=False)
+    e.set_footer(text="Keep this server private: only you should be in it.")
+    return e
 
 
 setgroup = app_commands.Group(name="set", description="Bot-owner settings", guild_only=True)
@@ -4240,7 +4697,12 @@ async def set_data_centre(interaction: discord.Interaction):
     if not is_bot_owner(interaction.user):
         return await reply(interaction, "Only the bot owner can use this.")
     await interaction.response.defer(ephemeral=True)
-    await interaction.followup.send(await _data_centre_flow(interaction.guild), ephemeral=True)
+
+    async def update(e):
+        await interaction.edit_original_response(embed=e)
+
+    await update(dc_boot_embed(0))
+    await update(await _data_centre_flow(interaction.guild, update))
 
 
 bot.tree.add_command(setgroup)
@@ -4260,8 +4722,12 @@ async def set_data(ctx):
 
 @set_data.command(name="centre", aliases=["center"], hidden=True)
 async def set_data_centre_prefix(ctx):
-    async with ctx.typing():
-        await ctx.send(await _data_centre_flow(ctx.guild))
+    msg = await ctx.send(embed=dc_boot_embed(0))
+
+    async def update(e):
+        await msg.edit(embed=e)
+
+    await msg.edit(embed=await _data_centre_flow(ctx.guild, update))
 
 
 # ================================================================

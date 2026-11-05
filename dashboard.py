@@ -636,12 +636,20 @@ def setup(app, bot, ns):
             return bad("Discord refused that. Check the bot's permissions and role position.")
         return web.json_response({"ok": True, "member": member_row(guild, m)})
 
+    @guarded
+    async def help_api(req, s, _):
+        return web.json_response([
+            {"emoji": e, "title": t, "secure": t in ns["SECURE_MODULES"],
+             "rows": [{"usage": u, "desc": d} for u, d in rows]}
+            for e, t, rows in ns["help_pages"](ns["PREFIX"])])
+
     r = app.router
     r.add_get("/dashboard", page)
     r.add_get("/dashboard/login", login)
     r.add_get("/dashboard/callback", callback)
     r.add_get("/dashboard/logout", logout)
     r.add_get("/api/me", me)
+    r.add_get("/api/help", help_api)
     r.add_get(r"/api/guild/{gid:\d+}", detail)
     r.add_get(r"/api/guild/{gid:\d+}/state", state)
     r.add_get(r"/api/guild/{gid:\d+}/scan", scan)
@@ -755,9 +763,75 @@ details{border-top:1px solid var(--line);padding:10px 0}details:first-of-type{bo
  .top{display:flex;align-items:center;gap:14px;position:sticky;top:0;z-index:10;padding:calc(12px + env(safe-area-inset-top,0px)) 18px 12px;background:rgba(3,6,13,.85);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--line);font-size:20px}
  .top button{border:0;background:transparent;padding:4px}
  main{padding:20px 18px calc(48px + env(safe-area-inset-bottom,0px))}.tiles{grid-template-columns:repeat(2,1fr)}.h1{margin-top:20px}}
+/* ===== v2: motion, depth, help centre ===== */
+.aurora{position:fixed;inset:-20%;z-index:0;pointer-events:none;filter:blur(70px);opacity:.55}
+.aurora i{position:absolute;border-radius:50%;width:46vmax;height:46vmax;mix-blend-mode:screen}
+.aurora i:nth-child(1){left:-8%;top:-12%;background:radial-gradient(circle,rgba(0,229,255,.55),transparent 65%);animation:drift1 22s ease-in-out infinite alternate}
+.aurora i:nth-child(2){right:-12%;top:20%;background:radial-gradient(circle,rgba(180,76,255,.5),transparent 65%);animation:drift2 28s ease-in-out infinite alternate}
+.aurora i:nth-child(3){left:25%;bottom:-25%;background:radial-gradient(circle,rgba(57,255,160,.28),transparent 65%);animation:drift3 32s ease-in-out infinite alternate}
+@keyframes drift1{to{transform:translate(18vw,14vh) scale(1.15)}}
+@keyframes drift2{to{transform:translate(-16vw,-10vh) scale(.9)}}
+@keyframes drift3{to{transform:translate(-12vw,-16vh) scale(1.2)}}
+#fx{position:fixed;inset:0;z-index:0;pointer-events:none;opacity:.75}
+#bar{position:fixed;left:0;top:0;height:2px;width:0;z-index:100;opacity:0;background:linear-gradient(90deg,var(--acc),var(--acc2));box-shadow:0 0 12px var(--acc);transition:width .35s ease,opacity .3s}
+#toasts{position:fixed;right:18px;bottom:calc(18px + env(safe-area-inset-bottom,0px));z-index:90;display:flex;flex-direction:column;gap:10px;align-items:flex-end;pointer-events:none}
+.toast{pointer-events:auto;max-width:min(86vw,360px);padding:12px 16px;border-radius:12px;border:1px solid var(--line);background:rgba(8,14,28,.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);box-shadow:0 10px 30px rgba(0,0,0,.5);animation:toastIn .35s cubic-bezier(.2,.9,.2,1) both;overflow-wrap:anywhere}
+.toast.ok{border-color:rgba(57,255,160,.6);box-shadow:0 0 22px rgba(57,255,160,.18)}
+.toast.bad{border-color:rgba(255,77,122,.7);box-shadow:0 0 22px rgba(255,77,122,.2)}
+.toast.out{animation:toastOut .3s ease both}
+@keyframes toastIn{from{opacity:0;transform:translateX(30px) scale(.96)}}
+@keyframes toastOut{to{opacity:0;transform:translateX(30px)}}
+@keyframes rise{from{opacity:0;transform:translateY(16px) scale(.985)}to{opacity:1;transform:none}}
+@keyframes slideIn{from{opacity:0;transform:translateX(-12px)}to{opacity:1;transform:none}}
+@keyframes shim{to{background-position:-200% 0}}
+@keyframes shine{to{background-position:220% 0}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes ping{0%{transform:scale(.8);opacity:.9}100%{transform:scale(2.6);opacity:0}}
+@keyframes flick{0%,100%,92%,95%,97%{opacity:1}93%{opacity:.35}96%{opacity:.6}}
+@keyframes blink{50%{opacity:0}}
+@keyframes ripple{to{transform:scale(1);opacity:0}}
+@keyframes glowp{0%,100%{box-shadow:0 0 12px rgba(0,229,255,.2)}50%{box-shadow:0 0 26px rgba(0,229,255,.55)}}
+main>*,.wrap>*{animation:rise .6s cubic-bezier(.2,.8,.2,1) both}
+main>*:nth-child(2){animation-delay:.04s}main>*:nth-child(3){animation-delay:.08s}main>*:nth-child(4){animation-delay:.12s}main>*:nth-child(5){animation-delay:.16s}main>*:nth-child(n+6){animation-delay:.2s}
+.wrap>*:nth-child(2){animation-delay:.05s}.wrap>*:nth-child(3){animation-delay:.1s}.wrap>*:nth-child(n+4){animation-delay:.15s}
+.cards>.gc,.tiles>div,.hgrid>.hc{animation:rise .55s cubic-bezier(.2,.8,.2,1) both;animation-delay:calc(var(--i,0)*45ms)}
+.ev{animation:slideIn .45s ease both;animation-delay:calc(var(--i,0)*50ms)}
+.cards.re>.gc,.hgrid.re>.hc{animation:none}
+main.noanim>*,main.noanim .tiles>div,main.noanim .ev,main.noanim .hc{animation:none!important}
+.big{background-size:220% 100%;animation:shine 9s linear infinite}
+.panel{background:radial-gradient(320px circle at var(--mx,-400px) var(--my,-400px),rgba(0,229,255,.09),transparent 62%),linear-gradient(160deg,var(--panel2),var(--panel))}
+.gc,.card2,.tiles div{background:radial-gradient(260px circle at var(--mx,-400px) var(--my,-400px),rgba(0,229,255,.11),transparent 62%),linear-gradient(rgba(6,12,26,.7),rgba(6,12,26,.7))}
+button,.btn{position:relative;overflow:hidden}nav button{overflow:visible}
+.rp{position:absolute;border-radius:50%;pointer-events:none;background:rgba(255,255,255,.35);transform:scale(0);animation:ripple .6s ease-out forwards}
+nav button .ic{transition:transform .25s,color .2s,filter .2s}nav button:hover .ic{transform:scale(1.18) rotate(-6deg);color:var(--acc)}
+nav button.on .ic{color:var(--acc);filter:drop-shadow(0 0 6px var(--acc))}
+.dot{position:relative}.dot::after{content:"";position:absolute;inset:0;border-radius:50%;border:2px solid var(--st,transparent);animation:ping 2.4s ease-out infinite}
+.sh .av{animation:glowp 3s ease-in-out infinite}
+.gc{transition:border-color .2s,transform .25s cubic-bezier(.2,.8,.2,1),box-shadow .2s}.gc:hover{transform:translateY(-4px)}
+.sk{height:16px;border-radius:10px;background:linear-gradient(90deg,rgba(255,255,255,.04) 25%,rgba(0,229,255,.14) 50%,rgba(255,255,255,.04) 75%);background-size:200% 100%;animation:shim 1.3s linear infinite}
+.login .ring{position:relative}
+.login .ring::before{content:"";position:absolute;inset:-9px;border-radius:50%;border:2px solid transparent;border-top-color:var(--acc2);border-right-color:var(--acc);animation:spin 3s linear infinite}
+.login .ring::after{content:"";position:absolute;inset:-18px;border-radius:50%;border:1px dashed rgba(0,229,255,.35);animation:spin 14s linear infinite reverse}
+.login h1{font-size:clamp(28px,7vw,38px);letter-spacing:.06em;text-transform:uppercase;margin-top:22px}
+.glitch{animation:flick 5s infinite}
+.boot{font:13px ui-monospace,Menlo,monospace;color:var(--accl);text-align:left;min-height:62px;margin:14px auto;max-width:300px;white-space:pre-wrap}
+.boot::after{content:"\258D";animation:blink 1s steps(2) infinite}
+.hhero .search{margin:0 0 14px;padding:0 18px}.hhero .search input{font-size:17px;padding:17px 0}
+.hmods{display:flex;gap:8px;flex-wrap:wrap}
+.hm{border-radius:99px;padding:7px 14px;font-size:14px;gap:8px}
+.hm b{font:600 12px ui-monospace,Menlo,monospace;color:var(--accl);background:rgba(0,229,255,.1);border-radius:99px;padding:1px 8px}
+.hm.on{background:linear-gradient(100deg,rgba(0,229,255,.25),rgba(180,76,255,.18));border-color:var(--acc);box-shadow:var(--glow)}
+.hgrid{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));margin-top:16px}
+.hc{display:flex;flex-direction:column;align-items:flex-start;gap:7px;text-align:left;width:100%;border-radius:14px;padding:14px 16px;background:radial-gradient(260px circle at var(--mx,-400px) var(--my,-400px),rgba(0,229,255,.13),transparent 62%),linear-gradient(rgba(6,12,26,.72),rgba(6,12,26,.72))}
+.hc code{font:600 14px ui-monospace,Menlo,monospace;color:var(--accl);overflow-wrap:anywhere;text-shadow:0 0 10px rgba(0,229,255,.35)}
+.hc .hd{color:#c9d8f0;font-size:14.5px;line-height:1.4;font-weight:400}
+.hc .ht{display:flex;justify-content:space-between;width:100%;font:600 11px ui-monospace,Menlo,monospace;letter-spacing:.12em;text-transform:uppercase;color:var(--mut)}
+.hc .cp{opacity:0;transition:opacity .2s;color:var(--acc)}.hc:hover .cp,.hc:focus-visible .cp{opacity:1}
+.hc.done{border-color:var(--ok);box-shadow:0 0 20px rgba(57,255,160,.25)}
+@media(max-width:860px){#toasts{left:14px;right:14px;align-items:stretch}.hc .cp{opacity:1}}
 main.ro [data-act="mact"]{display:none}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
-</style></head><body><div id="app"></div>
+</style></head><body><div class="aurora"><i></i><i></i><i></i></div><canvas id="fx"></canvas><div id="bar"></div><div id="toasts"></div><div id="app"></div>
 <script>
 const $=s=>document.querySelector(s),app=$('#app');let ME,G,gid,page='summary',timer,scanCache='',term='',pq='',mq='',mt;
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -773,7 +847,7 @@ compass:'<circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/>',ref
 out:'<path d="M9 4H5v16h4M16 8l4 4-4 4M20 12H9"/>',arrow:'<path d="M5 12h14M13 6l6 6-6 6"/>',chev:'<path d="M9 6l6 6-6 6"/>'};
 const ic=n=>`<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
 const NAV=[['PROTECTION & RECOVERY',[['antiraid','Anti-Raid','siren'],['antinuke','Anti-Nuke','shield'],['watch','Risk Watchlist','alert'],['quarantine','Quarantine','lock'],['verify','Verification','shield'],['members','Members','users'],['warnings','Warnings','alert']]],
-['OVERVIEW',[['summary','Summary','grid'],['feed','Threat Feed','pulse'],['updates','Updates','spark']]],
+['OVERVIEW',[['summary','Summary','grid'],['feed','Threat Feed','pulse'],['updates','Updates','spark'],['help','Help Centre','compass']]],
 ['CONFIGURE',[['access','Dashboard Access','lock'],['trusted','Trusted Members','users'],['safe','Channel Protection','shield'],['settings','Settings','cog'],['limits','Detection Limits','sliders']]]];
 const PSC={antiraid:'antiraid',feed:'antiraid',antinuke:'antinuke',watch:'members',warnings:'members',members:'members',quarantine:'quarantine',verify:'verify',trusted:'config',safe:'config',settings:'config',limits:'config'};
 const can=pg=>pg==='access'?!!G.root:!PSC[pg]||!!G.access[PSC[pg]];
@@ -784,24 +858,23 @@ const evList=(a,n)=>a.length?a.slice(0,n||99).map(evHtml).join(''):'<p class="mu
 const av=(g,c)=>g.icon?`<img class="av ${c||''}" src="${esc(g.icon)}" alt="">`:`<div class="av ${c||''}">${esc(([...g.name][0]||'?').toUpperCase())}</div>`;
 const panel=(t,sub,body,extra)=>`<section class="panel"><div class="ph"><div><h2 class="h2">${t}</h2>${sub?`<p class="sub">${sub}</p>`:''}</div>${extra||''}</div>${body}</section>`;
 const sw=(label,on,act)=>`<label class="lab">${label} <button class="switch ${on?'on':''}" role="switch" aria-checked="${on}" data-act="${act}"><i></i></button></label>`;
-async function api(p,body){const r=await fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json','X-Dash':'1'},body:JSON.stringify(body)}:{});
- if(r.status===401)throw{login:1};const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);return j}
+async function api(p,body){busy(1);try{const r=await fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json','X-Dash':'1'},body:JSON.stringify(body)}:{});
+ if(r.status===401)throw{login:1};const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);return j}finally{busy(-1)}}
 function favs(){try{return JSON.parse(localStorage.getItem('fav')||'[]')}catch(e){return[]}}
 function toggleFav(id){const f=favs(),i=f.indexOf(id);i<0?f.push(id):f.splice(i,1);try{localStorage.setItem('fav',JSON.stringify(f))}catch(e){}}
-function loginView(){app.innerHTML=`<div class="panel login"><div class="ring">${ic('shield')}</div><h1>Command Center</h1><p class="sub">Sign in with the Discord account you moderate with.</p><p><a class="btn pri" href="/dashboard/login">Sign in with Discord</a></p></div>`}
 /* ---------- server picker ---------- */
 function cardsHtml(){const f=favs(),t=pq.toLowerCase();
  const l=ME.guilds.filter(g=>g.name.toLowerCase().includes(t)).sort((a,b)=>(f.includes(b.id)-f.includes(a.id))||a.name.localeCompare(b.name));
  $('#cnt').textContent=l.length;
  $('#cards').innerHTML=l.length?l.map(g=>`<div class="gc"><div class="gh">${av(g)}<div><b>${esc(g.name)}</b><small>${ic('cog')} ${esc(g.role)}</small></div>
  <button class="heart ${f.includes(g.id)?'on':''}" data-act="fav" data-id="${g.id}" aria-label="Favorite">${ic('heart')}</button></div>
- <button class="mg" data-act="open" data-id="${g.id}">Manage server ${ic('arrow')}</button></div>`).join(''):'<p class="mut">No servers match.</p>'}
+ <button class="mg" data-act="open" data-id="${g.id}">Manage server ${ic('arrow')}</button></div>`).join(''):'<p class="mut">No servers match.</p>';stagger($('#cards'))}
 function pickerView(){clearInterval(timer);history.replaceState(null,'','#');
  app.innerHTML=`<div class="wrap"><div class="eyebrow">COMMAND CENTER</div><h1 class="big">Choose a server</h1><p class="sub">Select a community you can manage.</p>
  <div class="btns"><button data-act="refresh">${ic('refresh')} Refresh</button><a class="btn" href="/dashboard/logout">${ic('out')} Sign out</a></div><hr>
  <section class="panel" style="margin-top:0"><h2 class="h2">Your communities</h2><p class="sub">Favorites stay at the top on this browser.</p>
  <label class="search">${ic('search')}<input id="pq" type="text" placeholder="Search servers…" value="${esc(pq)}" autocomplete="off"></label>
- <div class="count">${ic('cog')} Servers <span class="badge" id="cnt"></span></div><div class="cards" id="cards"></div></section></div>`;cardsHtml()}
+ <div class="count">${ic('cog')} Servers <span class="badge" id="cnt"></span></div><div class="cards" id="cards"></div></section></div>`;cardsHtml();setTimeout(()=>{const c=$('#cards');if(c)c.classList.add('re')},900)}
 /* ---------- dashboard shell ---------- */
 function navHtml(){const t=term.toLowerCase();return NAV.map(([g,items])=>{const it=items.filter(i=>can(i[0])&&i[1].toLowerCase().includes(t));
  return it.length?`<div class="grp">${g}</div>`+it.map(i=>`<button data-act="nav" data-page="${i[0]}" class="${i[0]===page?'on':''}">${ic(i[2])}${i[1]}</button>`).join(''):''}).join('')||'<p class="mut" style="padding:8px">No matches.</p>'}
@@ -885,18 +958,20 @@ function sfilter(v){v=v.toLowerCase().trim();document.querySelectorAll('.sfgrp')
 function show(){if(!PAGES[page]||!can(page))page='summary';$('#main').innerHTML=PAGES[page]();
  const lv=PSC[page]&&G.access[PSC[page]],m=$('#main');m.classList.toggle('ro',lv==='view');
  if(lv==='view'){m.querySelectorAll('button,input,select').forEach(e=>{if(!(e.dataset.act==='reload'||e.id==='mq'||e.id==='sq'))e.disabled=true});m.insertAdjacentHTML('afterbegin','<div class="pill warn"><span class="dot"></span>View-only access. Ask the server owner for Manage to change things.</div>')}
- $('#nav').innerHTML=navHtml();history.replaceState(null,'','#'+gid+'/'+page);if(page==='members')runSearch()}
-async function openGuild(id,pg){gid=id;if(pg&&PAGES[pg])page=pg;scanCache='';G=await api('/api/guild/'+gid);G.checked=new Date().toLocaleString();shell();show();window.scrollTo(0,0);
+ $('#nav').innerHTML=navHtml();history.replaceState(null,'','#'+gid+'/'+page);if(page==='members')runSearch();if(page==='help')loadHelp();const key=gid+'/'+page;post(key!==lastRendered);lastRendered=key}
+async function openGuild(id,pg){gid=id;if(pg&&PAGES[pg])page=pg;scanCache='';lastRendered='';skel();try{G=await api('/api/guild/'+gid)}catch(e){if(!e.login)pickerView();throw e}G.checked=new Date().toLocaleString();shell();show();window.scrollTo(0,0);
  clearInterval(timer);timer=setInterval(async()=>{if(document.hidden)return;try{Object.assign(G,await api(`/api/guild/${gid}/state`));G.checked=new Date().toLocaleString();
   if(['summary','antiraid','feed','quarantine'].includes(page)&&!/INPUT|SELECT/.test(document.activeElement.tagName))show()}catch(e){if(e.login)loginView()}},10000)}
 async function init(){try{ME=await api('/api/me')}catch(e){return loginView()}
  if(!ME.guilds.length){app.innerHTML='<div class="panel login"><h2>No access yet</h2><p class="sub">Dashboard access is delegated. Ask the server owner to run the dashaccess command for you.</p><a href="/dashboard/logout">Sign out</a></div>';return}
  const [h,pg]=location.hash.slice(1).split('/');const g=ME.guilds.find(x=>x.id===h)||(ME.guilds.length===1&&ME.guilds[0]);
  g?await openGuild(g.id,pg):pickerView()}
-document.addEventListener('input',e=>{if(e.target.id==='pq'){pq=e.target.value;cardsHtml()}if(e.target.id==='mq'){mq=e.target.value;clearTimeout(mt);mt=setTimeout(runSearch,300)}if(e.target.id==='ns'){term=e.target.value;$('#nav').innerHTML=navHtml()}});
+document.addEventListener('input',e=>{if(e.target.id==='pq'){pq=e.target.value;cardsHtml()}if(e.target.id==='mq'){mq=e.target.value;clearTimeout(mt);mt=setTimeout(runSearch,300)}if(e.target.id==='ns'){term=e.target.value;$('#nav').innerHTML=navHtml()}if(e.target.id==='hq'){hq=e.target.value;helpGrid(false)}});
 document.addEventListener('keydown',e=>{if(e.key==='/'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)&&$('#ns')){e.preventDefault();$('#ns').focus()}});
 app.onclick=async e=>{const b=e.target.closest('[data-act]');if(!b)return;const a=b.dataset.act,p='/api/guild/'+gid;
  if(a==='menu'){$('#shell').classList.toggle('open');return}
+ if(a==='hcopy'){const c=b.dataset.cmd;(navigator.clipboard?navigator.clipboard.writeText(c):Promise.reject()).then(()=>toast('Copied '+c,'ok'),()=>toast('Copy failed. Select it by hand.','bad'));b.classList.add('done');setTimeout(()=>b.classList.remove('done'),900);return}
+ if(a==='hmod'){hm=+b.dataset.m;helpGrid(true);return}
  if(a==='nav'){page=b.dataset.page;$('#shell').classList.remove('open');show();window.scrollTo(0,0);return}
  if(a==='servers'){pickerView();return}
  if(a==='fav'){toggleFav(b.dataset.id);cardsHtml();return}
@@ -908,7 +983,7 @@ app.onclick=async e=>{const b=e.target.closest('[data-act]');if(!b)return;const 
   if(a==='lock'){if(!G.locked&&!confirm('Lock every channel @everyone can talk in?'))return;Object.assign(G,await api(p+'/lockdown',{value:!G.locked}));show()}
   if(a==='scan'){scanCache=scanHtml(await api(p+'/scan'));$('#scan').innerHTML=scanCache}
   if(a==='nuke'){G.nuke.enabled=(await api(p+'/nuke',{value:!G.nuke.enabled})).enabled;show()}
-  if(a==='save'){await api(p+'/settings',{log_channel:$('#logch').value,prefix:$('#pfx').value,exempt_staff:$('#ex').checked});$('#saved').textContent='Saved'}
+  if(a==='save'){await api(p+'/settings',{log_channel:$('#logch').value,prefix:$('#pfx').value,exempt_staff:$('#ex').checked});$('#saved').textContent='Saved';toast('Saved','ok')}
   if(a==='mact'){const d=b.dataset.do,body={action:d,user_id:b.dataset.id};
    if(d==='mute'){const m=prompt('Mute for how many minutes?','60');if(m===null)return;body.minutes=parseInt(m)||60}
    if(d==='warn'||d==='mute'||d==='quarantine'){const r=prompt('Reason (optional)');if(r===null)return;body.reason=r}
@@ -918,19 +993,69 @@ app.onclick=async e=>{const b=e.target.closest('[data-act]');if(!b)return;const 
   if(a==='vtoggle'){G.verify=await api(p+'/verify',{enabled:!G.verify.enabled});show()}
   if(a==='vsave'||a==='vpost'){G.verify=await api(p+'/verify',{role:$('#vrole').value,member_role:$('#vmem').value,channel:$('#vch').value,post:a==='vpost'});show();$('#saved').textContent=a==='vpost'?'Saved and posted':'Saved'}
   if(a==='vlock'){if(!confirm('Hide every channel except the verify channel from the Unverified role?'))return;G.verify=await api(p+'/verify',{lock:true});show()}
-  if(a==='vsync'){if(!confirm('Remove Unverified from verified members and give it to everyone without the Verified role? If channels are locked, unverified members lose access.'))return;const r=await api(p+'/verify',{sync:true});G.verify=r;show();alert(r.sync_msg||'Done')}
+  if(a==='vsync'){if(!confirm('Remove Unverified from verified members and give it to everyone without the Verified role? If channels are locked, unverified members lose access.'))return;const r=await api(p+'/verify',{sync:true});G.verify=r;show();toast(r.sync_msg||'Done','ok')}
   if(a==='vunlock'){if(!confirm('Give Unverified members normal channel access again?'))return;G.verify=await api(p+'/verify',{unlock:true});show()}
-  if(a==='savelim'){const body={};document.querySelectorAll('.lim').forEach(i=>body[i.dataset.key]=i.value);G.limit_rows=await api(p+'/limits',body);$('#saved').textContent='Saved'}
+  if(a==='savelim'){const body={};document.querySelectorAll('.lim').forEach(i=>body[i.dataset.key]=i.value);G.limit_rows=await api(p+'/limits',body);$('#saved').textContent='Saved';toast('Saved','ok')}
   if(a==='resetlim'){if(!confirm('Reset every limit to the bot default?'))return;G.limit_rows=await api(p+'/limits',{reset:true});show()}
   if(a==='trustadd'){G.trusted=await api(p+'/trusted',{add:$('#tid').value});show()}
   if(a==='accsave'||a==='accadd'||a==='accrevoke'){const box=b.closest('[data-uid]'),uid=a==='accadd'?$('#accid').value.trim():box.dataset.uid;
    if(a==='accrevoke'&&!confirm('Remove all dashboard access for this person?'))return;
    const scopes={};box.querySelectorAll('select[data-sc]').forEach(x=>{if(x.value)scopes[x.dataset.sc]=x.value});
-   try{const r=await api(p+'/access',a==='accrevoke'?{user_id:uid,revoke:true}:{user_id:uid,scopes});G.delegates=r.delegates;show()}catch(err){alert(err.message)}}
+   try{const r=await api(p+'/access',a==='accrevoke'?{user_id:uid,revoke:true}:{user_id:uid,scopes});G.delegates=r.delegates;show()}catch(err){toast(err.message,'bad')}}
   if(a==='safetog'){const y=scrollY,q=$('#sq')?$('#sq').value:'';G.safe=await api(p+'/safe',b.dataset.on==='1'?{add:b.dataset.id}:{remove:b.dataset.id});show();if(q){$('#sq').value=q;sfilter(q)}scrollTo(0,y)}
   if(a==='safeclear'){if(!confirm('Turn auto-mod on in every channel again?'))return;G.safe=await api(p+'/safe',{clear:true});show()}
   if(a==='untrust'){G.trusted=await api(p+'/trusted',{remove:b.dataset.id});show()}
- }catch(err){if(err.login)loginView();else alert(err.message)}finally{b.disabled=false}};
+ }catch(err){if(err.login)loginView();else toast(err.message,'bad')}finally{b.disabled=false}};
+/* ---------- v2: effects, toasts, skeleton, help centre ---------- */
+const reduced=matchMedia('(prefers-reduced-motion:reduce)').matches;
+let hq='',hm=-1,helpData=null,busyN=0,lastRendered='';
+function busy(d){busyN=Math.max(0,busyN+d);const b=$('#bar');if(!b)return;
+ if(busyN){b.style.opacity=1;b.style.width='70%'}else{b.style.width='100%';setTimeout(()=>{if(!busyN){b.style.opacity=0;setTimeout(()=>{if(!busyN)b.style.width='0'},350)}},200)}}
+function toast(msg,kind){const box=$('#toasts');if(!box)return;const t=document.createElement('div');t.className='toast '+(kind||'');t.textContent=msg;box.appendChild(t);
+ setTimeout(()=>{t.classList.add('out');setTimeout(()=>t.remove(),320)},kind==='bad'?5200:2800)}
+function stagger(root){if(root)root.querySelectorAll('.cards>.gc,.tiles>div,.ev,.hgrid>.hc').forEach((el,i)=>el.style.setProperty('--i',Math.min(i,14)))}
+function countUp(root){if(reduced||!root)return;root.querySelectorAll('.tiles b').forEach(b=>{const s=b.textContent.trim();if(!/^\d+$/.test(s)||+s<2)return;const n=+s,t0=performance.now(),D=Math.min(1100,400+n*3);
+ const f=t=>{const k=Math.min(1,(t-t0)/D);b.textContent=Math.round(n*(1-Math.pow(1-k,3)));if(k<1)requestAnimationFrame(f)};b.textContent='0';requestAnimationFrame(f)})}
+function post(fresh){const m=$('#main');if(!m)return;m.classList.toggle('noanim',!fresh);stagger(m);if(fresh)countUp(m)}
+function skel(){app.innerHTML='<div class="wrap"><div class="sk" style="height:14px;width:140px"></div><div class="sk" style="height:44px;width:min(380px,80%);margin-top:14px"></div><div class="sk" style="height:18px;width:min(520px,90%);margin-top:14px"></div><div class="sk" style="height:180px;margin-top:26px;border-radius:16px"></div><div class="sk" style="height:120px;margin-top:18px;border-radius:16px"></div></div>'}
+function typeBoot(){const el=$('#boot');if(!el)return;const L=['> initialising secure channel…','> handshake ok','> awaiting operator'];
+ if(reduced){el.textContent=L.join('\n');return}
+ let li=0,ci=0;(function step(){if(!$('#boot')||li>=L.length)return;const line=L[li];ci++;el.textContent=L.slice(0,li).join('\n')+(li?'\n':'')+line.slice(0,ci);
+  if(ci>=line.length){li++;ci=0;setTimeout(step,260)}else setTimeout(step,28)})()}
+function loginView(){app.innerHTML=`<div class="panel login"><div class="ring">${ic('shield')}</div><h1 class="glitch">Command Center</h1><p class="sub">Sign in with the Discord account you moderate with.</p><div class="boot" id="boot"></div><p><a class="btn pri" href="/dashboard/login">Sign in with Discord</a></p></div>`;typeBoot()}
+/* ---------- help centre ---------- */
+PAGES.help=()=>head('Help Centre','Every command in one place. Search, filter by module, click a card to copy it.')+
+ `<div class="tiles" id="htiles"><div>Modules<b>—</b></div><div>Commands<b>—</b></div><div>Slash<b>—</b></div><div>Prefix<b>${esc(G.prefix)}</b></div></div>
+ <section class="panel hhero"><label class="search">${ic('search')}<input id="hq" type="text" placeholder="Search… try “mute”, “warn”, “lockdown”" value="${esc(hq)}" autocomplete="off"></label><div class="hmods" id="hmods"></div></section>
+ <div class="hgrid" id="hgrid">${'<div class="sk" style="height:96px;border-radius:14px"></div>'.repeat(6)}</div>`;
+function helpGrid(animate){const g=$('#hgrid'),mm=$('#hmods');if(!g||!helpData)return;
+ const terms=hq.toLowerCase().split(/\s+/).filter(Boolean),pf=G.prefix,hit=(m,r)=>{const h=(r.usage+' '+r.desc+' '+m.title).toLowerCase();return terms.every(x=>h.includes(x))};
+ const counts=helpData.map(m=>m.rows.filter(r=>hit(m,r)).length),rows=[];
+ helpData.forEach((m,mi)=>{if(hm<0||hm===mi)m.rows.forEach(r=>{if(hit(m,r))rows.push({m,r})})});
+ mm.innerHTML=`<button class="hm ${hm<0?'on':''}" data-act="hmod" data-m="-1">All <b>${counts.reduce((a,b)=>a+b,0)}</b></button>`+
+  helpData.map((m,mi)=>`<button class="hm ${hm===mi?'on':''}" data-act="hmod" data-m="${mi}">${m.emoji} ${esc(m.title)} <b>${counts[mi]}</b></button>`).join('');
+ g.classList.toggle('re',!animate);
+ g.innerHTML=rows.length?rows.map(({m,r})=>{const c=r.usage[0]==='/'?r.usage:pf+r.usage;
+  return `<button class="hc" data-act="hcopy" data-cmd="${esc(c)}"><span class="ht"><span>${m.emoji} ${esc(m.title)}${m.secure?' 🔐':''}</span><span class="cp">COPY</span></span><code>${esc(c)}</code><span class="hd">${esc(r.desc)}</span></button>`}).join(''):
+  '<p class="mut">No commands match. Try fewer words.</p>';
+ stagger(g)}
+async function loadHelp(){try{if(!helpData)helpData=await api('/api/help');if(page!=='help')return;const d=helpData,t=$('#htiles');
+ if(t){const b=t.querySelectorAll('b');b[0].textContent=d.length;b[1].textContent=d.reduce((a,m)=>a+m.rows.length,0);b[2].textContent=d.reduce((a,m)=>a+m.rows.filter(r=>r.usage[0]==='/').length,0);countUp(t)}
+ helpGrid(true)}catch(e){if(e.login)loginView();else toast(e.message,'bad')}}
+/* ---------- pointer + canvas effects ---------- */
+document.addEventListener('pointermove',e=>{const t=e.target.closest&&e.target.closest('.panel,.gc,.card2,.tiles>div,.hc');if(t){const r=t.getBoundingClientRect();t.style.setProperty('--mx',(e.clientX-r.left)+'px');t.style.setProperty('--my',(e.clientY-r.top)+'px')}},{passive:true});
+document.addEventListener('pointerdown',e=>{const b=e.target.closest&&e.target.closest('button,.btn');if(!b||b.disabled||reduced||b.closest('nav')||b.classList.contains('switch'))return;
+ const r=b.getBoundingClientRect(),s=Math.max(r.width,r.height)*2,i=document.createElement('span');i.className='rp';
+ i.style.cssText=`width:${s}px;height:${s}px;left:${e.clientX-r.left-s/2}px;top:${e.clientY-r.top-s/2}px`;b.appendChild(i);setTimeout(()=>i.remove(),650)});
+(function(){const c=$('#fx');if(!c||reduced)return;const x=c.getContext('2d');let W,H,D,pts=[],mx=-1e4,my=-1e4;
+ function size(){D=Math.min(devicePixelRatio||1,2);W=c.width=innerWidth*D;H=c.height=innerHeight*D;c.style.width=innerWidth+'px';c.style.height=innerHeight+'px';
+  const n=Math.min(64,Math.floor(innerWidth*innerHeight/26000));pts=Array.from({length:n},()=>({x:Math.random()*W,y:Math.random()*H,vx:(Math.random()-.5)*.3*D,vy:(Math.random()-.5)*.3*D}))}
+ addEventListener('resize',size);addEventListener('pointermove',e=>{mx=e.clientX*D;my=e.clientY*D},{passive:true});size();
+ (function tick(){requestAnimationFrame(tick);if(document.hidden)return;x.clearRect(0,0,W,H);const L=150*D;
+  for(let i=0;i<pts.length;i++){const p=pts[i];p.x+=p.vx;p.y+=p.vy;if(p.x<0||p.x>W)p.vx*=-1;if(p.y<0||p.y>H)p.vy*=-1;
+   const dm=Math.hypot(p.x-mx,p.y-my);if(dm>.5&&dm<L*1.3){p.x+=(p.x-mx)/dm*.6;p.y+=(p.y-my)/dm*.6}
+   x.fillStyle='rgba(143,243,255,.8)';x.beginPath();x.arc(p.x,p.y,1.4*D,0,6.283);x.fill();
+   for(let j=i+1;j<pts.length;j++){const q=pts[j],d=Math.hypot(p.x-q.x,p.y-q.y);if(d<L){x.strokeStyle=`rgba(0,229,255,${.22*(1-d/L)})`;x.lineWidth=D*.8;x.beginPath();x.moveTo(p.x,p.y);x.lineTo(q.x,q.y);x.stroke()}}}})()})();
 init();
 </script></body></html>
 """
