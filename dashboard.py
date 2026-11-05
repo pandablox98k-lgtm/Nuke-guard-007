@@ -236,6 +236,69 @@ def setup(app, bot, ns):
                                color=discord.Color.orange(), user=m)
         return web.json_response({"delegates": delegates(guild)})
 
+    def ann_state(guild):
+        a = ns["ann_cfg"](guild.id)
+        return {"channel": str(a["channel"]) if a["channel"] else "", "role": str(a["role"]) if a["role"] else "",
+                "count": a["count"], "history": a["history"][:10],
+                "roles": [{"id": str(r.id), "name": r.name} for r in reversed(guild.roles)
+                          if not r.is_default() and not r.managed][:100],
+                "types": {k: [v[0], v[1]] for k, v in ns["ANN_TYPES"].items()}}
+
+    @guarded
+    @perm("announce")
+    async def announce_cfg(req, s, guild):
+        body = await req.json()
+        a = ns["ann_cfg"](guild.id)
+        bad = lambda msg: web.json_response({"error": msg}, status=400)
+        if "channel" in body or "role" in body:
+            if "channel" in body:
+                cid = str(body["channel"])
+                if cid == "":
+                    a["channel"] = None
+                elif cid in {str(c.id) for c in guild.text_channels}:
+                    a["channel"] = int(cid)
+                else:
+                    return bad("Pick a text channel from this server.")
+            if "role" in body:
+                rid = str(body["role"])
+                if rid == "":
+                    a["role"] = None
+                elif rid in {str(r.id) for r in guild.roles if not r.is_default()}:
+                    a["role"] = int(rid)
+                else:
+                    return bad("Pick a role from this server.")
+            ns["save_config"]()
+            return web.json_response(ann_state(guild))
+        ping = body.get("ping", "none")
+        if ping not in ns["ANN_PINGS"]:
+            return bad("Unknown ping option.")
+        if ping == "role" and not a["role"]:
+            return bad("Set a ping role first.")
+        if not a["channel"]:
+            return bad("Pick a broadcast channel first.")
+        try:
+            if body.get("launch"):
+                ch, n = await ns["ann_launch"](guild, ping=ping, by_name=s["name"])
+                title = "NUKE GUARD 007 IS ONLINE"
+            else:
+                kind = body.get("kind", "update")
+                title, text = str(body.get("title", "")).strip(), str(body.get("body", "")).strip()
+                if kind not in ns["ANN_TYPES"]:
+                    return bad("Unknown broadcast type.")
+                if not title or not text:
+                    return bad("Add a title and a message.")
+                if len(title) > 80 or len(text) > 1800:
+                    return bad("Title max 80 characters, message max 1800.")
+                ch, n = await ns["ann_send"](guild, kind=kind, title=title, body=text, ping=ping,
+                                             by_name=s["name"], rewards=bool(body.get("rewards")))
+        except discord.Forbidden:
+            return bad("I can't post in that channel. Check my permissions there.")
+        except (discord.HTTPException, ValueError) as ex:
+            return bad(str(ex) if isinstance(ex, ValueError) else "Discord refused the message.")
+        await ns["threat"](guild, "📡 Broadcast sent", f"#{n:04d} “{title}” in {ch.mention} by **{s['name']}** via the dashboard.",
+                           color=discord.Color.green())
+        return web.json_response(ann_state(guild))
+
     @guarded
     async def me(req, s, _):
         gs = [g for g in bot.guilds if allowed(s["uid"], g)]
@@ -282,12 +345,13 @@ def setup(app, bot, ns):
         for sc, empty in hidden.items():
             if not L(sc):
                 d.update(empty)
-        if not (L("config") or L("verify")):
+        if not (L("config") or L("verify") or L("announce")):
             d["channels"] = []
         d["counts"] = {"warned": d["counts"]["warned"] if L("members") else None,
                        "blacklisted": d["counts"]["blacklisted"] if L("members") else None,
                        "quarantined": d["counts"]["quarantined"] if L("quarantine") else None}
         d["access"] = {sc: ("manage" if L(sc) == 2 else "view") for sc in ns["DASH_SCOPES"] if L(sc)}
+        d["announce"] = ann_state(guild) if L("announce") else None
         d["root"] = d["owner"]
         if d["root"]:
             d["delegates"] = delegates(guild)
@@ -662,6 +726,7 @@ def setup(app, bot, ns):
     r.add_post(r"/api/guild/{gid:\d+}/limits", limits)
     r.add_get(r"/api/guild/{gid:\d+}/members", members)
     r.add_post(r"/api/guild/{gid:\d+}/verify", verify_cfg)
+    r.add_post(r"/api/guild/{gid:\d+}/announce", announce_cfg)
     r.add_post(r"/api/guild/{gid:\d+}/member", member_action)
     r.add_post(r"/api/guild/{gid:\d+}/access", access_cfg)
     logging.info("Dashboard ready at %s/dashboard", BASE)
@@ -805,6 +870,12 @@ button,.btn{position:relative;overflow:hidden}nav button{overflow:visible}
 .rp{position:absolute;border-radius:50%;pointer-events:none;background:rgba(255,255,255,.35);transform:scale(0);animation:ripple .6s ease-out forwards}
 nav button .ic{transition:transform .25s,color .2s,filter .2s}nav button:hover .ic{transform:scale(1.18) rotate(-6deg);color:var(--acc)}
 nav button.on .ic{color:var(--acc);filter:drop-shadow(0 0 6px var(--acc))}
+.bc{margin-top:16px;border-radius:14px;padding:16px 18px;background:rgba(3,10,22,.7);border:1px solid var(--bc,#00e5ff);border-left-width:4px;box-shadow:0 0 22px -8px var(--bc,#00e5ff);animation:bcin .35s ease both}
+.bch{font-size:12px;letter-spacing:.14em;color:var(--bc,#00e5ff);font-weight:700}.bct{font-size:20px;font-weight:800;margin:8px 0}
+.bcm{margin:0 0 10px;padding:10px 12px;border-radius:8px;background:rgba(0,0,0,.45);font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;color:var(--bc,#00e5ff);white-space:pre-wrap}
+.bcb{white-space:pre-wrap;overflow-wrap:anywhere}.bcl{margin-top:12px;letter-spacing:2px;color:var(--bc,#00e5ff);opacity:.7;font-size:13px}
+@keyframes bcin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+textarea{font:inherit;color:var(--ink);background:rgba(3,10,22,.7);border:1px solid var(--line);border-radius:10px;padding:10px 14px;max-width:100%;width:100%;resize:vertical;transition:border-color .15s,box-shadow .15s}textarea:focus{border-color:var(--acc);box-shadow:var(--glow);outline:0}
 .dot{position:relative}.dot::after{content:"";position:absolute;inset:0;border-radius:50%;border:2px solid var(--st,transparent);animation:ping 2.4s ease-out infinite}
 .sh .av{animation:glowp 3s ease-in-out infinite}
 .gc{transition:border-color .2s,transform .25s cubic-bezier(.2,.8,.2,1),box-shadow .2s}.gc:hover{transform:translateY(-4px)}
@@ -848,8 +919,9 @@ out:'<path d="M9 4H5v16h4M16 8l4 4-4 4M20 12H9"/>',arrow:'<path d="M5 12h14M13 6
 const ic=n=>`<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
 const NAV=[['PROTECTION & RECOVERY',[['antiraid','Anti-Raid','siren'],['antinuke','Anti-Nuke','shield'],['watch','Risk Watchlist','alert'],['quarantine','Quarantine','lock'],['verify','Verification','shield'],['members','Members','users'],['warnings','Warnings','alert']]],
 ['OVERVIEW',[['summary','Summary','grid'],['feed','Threat Feed','pulse'],['updates','Updates','spark'],['help','Help Centre','compass']]],
+['COMMUNITY',[['announce','Announcements','spark']]],
 ['CONFIGURE',[['access','Dashboard Access','lock'],['trusted','Trusted Members','users'],['safe','Channel Protection','shield'],['settings','Settings','cog'],['limits','Detection Limits','sliders']]]];
-const PSC={antiraid:'antiraid',feed:'antiraid',antinuke:'antinuke',watch:'members',warnings:'members',members:'members',quarantine:'quarantine',verify:'verify',trusted:'config',safe:'config',settings:'config',limits:'config'};
+const PSC={antiraid:'antiraid',feed:'antiraid',antinuke:'antinuke',watch:'members',warnings:'members',members:'members',quarantine:'quarantine',verify:'verify',announce:'announce',trusted:'config',safe:'config',settings:'config',limits:'config'};
 const can=pg=>pg==='access'?!!G.root:!PSC[pg]||!!G.access[PSC[pg]];
 const kind=t=>/🚨|🔒|🛡️|⚠️|🔴/.test(t)?'bad':/🟢|🔓|📋|✅/.test(t)?'ok':'';
 const fmtUp=s=>{const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+'d ':'')+h+'h '+m+'m'};
@@ -858,6 +930,10 @@ const evList=(a,n)=>a.length?a.slice(0,n||99).map(evHtml).join(''):'<p class="mu
 const av=(g,c)=>g.icon?`<img class="av ${c||''}" src="${esc(g.icon)}" alt="">`:`<div class="av ${c||''}">${esc(([...g.name][0]||'?').toUpperCase())}</div>`;
 const panel=(t,sub,body,extra)=>`<section class="panel"><div class="ph"><div><h2 class="h2">${t}</h2>${sub?`<p class="sub">${sub}</p>`:''}</div>${extra||''}</div>${body}</section>`;
 const sw=(label,on,act)=>`<label class="lab">${label} <button class="switch ${on?'on':''}" role="switch" aria-checked="${on}" data-act="${act}"><i></i></button></label>`;
+const ANNC={update:'#00e5ff',alert:'#ff4d7a',event:'#b44cff',maintenance:'#ffc24a'};
+function annPrev(){const k=$('#annK'),t=$('#annT'),b=$('#annB'),el=$('#annPrev');if(!k||!el)return;const A=G.announce,ty=A.types[k.value],n=A.count+1,bn=((ME.bot&&ME.bot.name)||'NUKE GUARD').toUpperCase();
+ el.style.setProperty('--bc',ANNC[k.value]);
+ el.innerHTML=`<div class="bch">◤ ${esc(bn)} // SYSTEM BROADCAST ◢</div><div class="bct">${ty[1]} ${esc(t.value||'Your title here')}</div><pre class="bcm">BROADCAST: #${String(n).padStart(4,'0')}\nTYPE: ${ty[0]}\nSTATUS: LIVE</pre><div class="bcb">${esc(b.value||'Your message appears here.')}</div><div class="bcl">${'▰'.repeat(18)}</div>`}
 async function api(p,body){busy(1);try{const r=await fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json','X-Dash':'1'},body:JSON.stringify(body)}:{});
  if(r.status===401)throw{login:1};const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);return j}finally{busy(-1)}}
 function favs(){try{return JSON.parse(localStorage.getItem('fav')||'[]')}catch(e){return[]}}
@@ -913,7 +989,7 @@ feed:()=>head('Threat Feed','Saved history: the latest 200 entries, kept across 
 updates:()=>head('Updates','Oldest to newest, same as /whatsnew.')+panel('What’s new','',ME.changelog.map((c,i)=>`<details ${i===ME.changelog.length-1?'open':''}><summary><b>Update ${i+1} — ${esc(c.title)}</b></summary><ul>${c.items.map(x=>`<li>${esc(x).replace(/`([^`]+)`/g,'<span class="mono">$1</span>')}</li>`).join('')}</ul></details>`).join('')),
 trusted:()=>head('Trusted Members','Skipped by auto-mod.')+panel('Trusted members','',`<div class="chips">${G.trusted.length?G.trusted.map(t=>`<span class="chip">${esc(t.name)} <span class="mono mut">${t.id}</span><button data-act="untrust" data-id="${t.id}" aria-label="Remove">✕</button></span>`).join(''):'<span class="mut">No one yet.</span>'}</div>
  <p style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px"><input type="text" id="tid" placeholder="User ID" inputmode="numeric"> <button data-act="trustadd">Add</button></p>`),
-access:()=>{const SC=[['antiraid','Anti-Raid & Threat Feed'],['antinuke','Anti-Nuke'],['quarantine','Quarantine'],['verify','Verification'],['members','Members, Warnings & Watchlist'],['config','Settings, Trusted, Channels & Limits']],
+access:()=>{const SC=[['antiraid','Anti-Raid & Threat Feed'],['antinuke','Anti-Nuke'],['quarantine','Quarantine'],['verify','Verification'],['members','Members, Warnings & Watchlist'],['announce','Announcements'],['config','Settings, Trusted, Channels & Limits']],
  rows=cur=>SC.map(x=>`<label class="f">${x[1]}</label><select data-sc="${x[0]}"><option value="">No access</option><option value="view" ${cur[x[0]]==='view'?'selected':''}>View only</option><option value="manage" ${cur[x[0]]==='manage'?'selected':''}>Manage</option></select>`).join('');
  return head('Dashboard Access','Only the server owner and bot owner open everything. Everyone else needs delegation, section by section.')+
  panel('Delegates','Changes apply instantly and are logged to the threat log. Delegates can never delegate further.',G.delegates.length?G.delegates.map(d=>`<div class="card2" data-uid="${d.id}"><div class="row2"><div><b>${esc(d.name)}</b> <span class="mono mut">${d.id}</span>${d.present?'':' <span class="tag bad">not in server</span>'}</div><button class="danger" data-act="accrevoke">Revoke all</button></div>${rows(d.scopes)}<p><button class="pri" data-act="accsave">Save</button></p></div>`).join(''):'<p class="mut">No one is delegated yet. Only you and the bot owner can open the dashboard.</p>')+
@@ -944,6 +1020,21 @@ verify:()=>{const v=G.verify,roles=sel=>G.roles.map(r=>`<option value="${r.id}" 
  `<p class="mut">Locking hides every channel except the verify channel from Unverified members. People already in the server keep access, and new channels are locked automatically.</p>
  <p style="display:flex;gap:10px;flex-wrap:wrap"><button class="danger" data-act="vlock">Lock channels</button><button data-act="vunlock">Unlock</button></p>`)+
  panel('Sync roles','Fix existing members in one go.',`<p class="mut">Removes Unverified from everyone who has the Verified role, and gives Unverified to everyone who doesn't. Bots and members above the bot are skipped.</p><p><button class="danger" data-act="vsync">Scan and fix roles</button></p>`)},
+announce:()=>{const A=G.announce,hist=A.history.length?A.history.map(h=>`<div class="ev"><time>${new Date(h.t*1000).toLocaleString()}</time><b>#${String(h.n).padStart(4,'0')} · ${esc(h.title)}</b><div class="mut">${esc((A.types[h.kind]||['',''])[0])} · by ${esc(h.by)}</div></div>`).join(''):'<p class="mut">Nothing sent yet.</p>';
+ return head('Announcements','Send sci-fi broadcasts to your community. Same thing as <span class="mono">'+esc(G.prefix)+'announce</span> in Discord.')+
+ panel('Compose broadcast','The preview updates as you type. Nothing is sent until you press Transmit.',
+ `<label class="f" for="annK">Type</label><select id="annK">${Object.entries(A.types).map(([k,v])=>`<option value="${k}">${v[1]} ${v[0]}</option>`).join('')}</select>
+ <label class="f" for="annT">Title</label><input type="text" id="annT" maxlength="80" placeholder="Big update incoming" autocomplete="off">
+ <label class="f" for="annB">Message</label><textarea id="annB" rows="5" maxlength="1800" placeholder="Write your announcement…"></textarea>
+ <label class="f" for="annP">Ping</label><select id="annP"><option value="none">No ping</option>${A.role?'<option value="role">Role ping</option>':''}<option value="everyone">@everyone</option></select>
+ <label class="f"><input type="checkbox" id="annR"> Attach reward buttons (5 / 25 invites, games, credit shop)</label>
+ <div class="bc" id="annPrev"></div>
+ <p class="btns"><button class="pri" data-act="annsend">📡 Transmit</button><button data-act="annlaunch">🚀 Post the 007 launch</button></p>`)+
+ panel('Channel &amp; ping role','Broadcasts are posted in this channel. The role is used when you pick Role ping.',
+ `<label class="f" for="annCh">Broadcast channel</label><select id="annCh"><option value="">(choose)</option>${G.channels.map(c=>`<option value="${c.id}" ${c.id===A.channel?'selected':''}>#${esc(c.name)}</option>`).join('')}</select>
+ <label class="f" for="annRole">Ping role</label><select id="annRole"><option value="">(none)</option>${A.roles.map(r=>`<option value="${r.id}" ${r.id===A.role?'selected':''}>${esc(r.name)}</option>`).join('')}</select>
+ <p class="btns"><button class="pri" data-act="anncfg">Save</button><span class="mut" id="saved"></span></p>`)+
+ panel(`History (${A.count} sent)`,'Latest 10 broadcasts.',hist)},
 members:()=>head('Members','Search a member to warn, mute or quarantine them.')+panel('Find a member','',`<label class="search">${ic('search')}<input id="mq" type="text" placeholder="Name or user ID (2+ characters)…" value="${esc(mq)}" autocomplete="off"></label><div id="mres"></div>`),
 warnings:()=>head('Warnings',`Auto-mute at ${G.warn_mute_at||'off'} warning(s).`)+panel(`Warned members (${G.warns.length})`,'',G.warns.length?G.warns.map(w=>`<div class="ev warn"><div class="row2"><div><b>${esc(w.name)}</b> <span class="mono mut">${w.id}</span><div class="mut">${w.count} warning(s) · last: ${esc(w.last)}</div></div><button data-act="mact" data-do="clearwarns" data-id="${w.id}">Clear</button></div></div>`).join(''):'<p class="mut">No warnings.</p>')};
 const mrow=m=>`<div class="gc" style="margin-bottom:12px"><div class="gh"><img class="av sm" src="${esc(m.avatar)}" alt=""><div><b>${esc(m.name)}</b><small class="mono">${esc(m.user)} · ${m.id}</small></div></div>
@@ -957,8 +1048,8 @@ function scanHtml(d){const row=i=>`<div class="ev ${i.perms.includes('administra
 function sfilter(v){v=v.toLowerCase().trim();document.querySelectorAll('.sfgrp').forEach(g=>{let any=false;g.querySelectorAll('.sfrow').forEach(r=>{const m=!v||r.dataset.n.includes(v);r.style.display=m?'':'none';if(m)any=true});g.style.display=any||!v?'':'none'})}
 function show(){if(!PAGES[page]||!can(page))page='summary';$('#main').innerHTML=PAGES[page]();
  const lv=PSC[page]&&G.access[PSC[page]],m=$('#main');m.classList.toggle('ro',lv==='view');
- if(lv==='view'){m.querySelectorAll('button,input,select').forEach(e=>{if(!(e.dataset.act==='reload'||e.id==='mq'||e.id==='sq'))e.disabled=true});m.insertAdjacentHTML('afterbegin','<div class="pill warn"><span class="dot"></span>View-only access. Ask the server owner for Manage to change things.</div>')}
- $('#nav').innerHTML=navHtml();history.replaceState(null,'','#'+gid+'/'+page);if(page==='members')runSearch();if(page==='help')loadHelp();const key=gid+'/'+page;post(key!==lastRendered);lastRendered=key}
+ if(lv==='view'){m.querySelectorAll('button,input,select,textarea').forEach(e=>{if(!(e.dataset.act==='reload'||e.id==='mq'||e.id==='sq'))e.disabled=true});m.insertAdjacentHTML('afterbegin','<div class="pill warn"><span class="dot"></span>View-only access. Ask the server owner for Manage to change things.</div>')}
+ $('#nav').innerHTML=navHtml();history.replaceState(null,'','#'+gid+'/'+page);if(page==='members')runSearch();if(page==='announce')annPrev();if(page==='help')loadHelp();const key=gid+'/'+page;post(key!==lastRendered);lastRendered=key}
 async function openGuild(id,pg){gid=id;if(pg&&PAGES[pg])page=pg;scanCache='';lastRendered='';skel();try{G=await api('/api/guild/'+gid)}catch(e){if(!e.login)pickerView();throw e}G.checked=new Date().toLocaleString();shell();show();window.scrollTo(0,0);
  clearInterval(timer);timer=setInterval(async()=>{if(document.hidden)return;try{Object.assign(G,await api(`/api/guild/${gid}/state`));G.checked=new Date().toLocaleString();
   if(['summary','antiraid','feed','quarantine'].includes(page)&&!/INPUT|SELECT/.test(document.activeElement.tagName))show()}catch(e){if(e.login)loginView()}},10000)}
@@ -966,7 +1057,7 @@ async function init(){try{ME=await api('/api/me')}catch(e){return loginView()}
  if(!ME.guilds.length){app.innerHTML='<div class="panel login"><h2>No access yet</h2><p class="sub">Dashboard access is delegated. Ask the server owner to run the dashaccess command for you.</p><a href="/dashboard/logout">Sign out</a></div>';return}
  const [h,pg]=location.hash.slice(1).split('/');const g=ME.guilds.find(x=>x.id===h)||(ME.guilds.length===1&&ME.guilds[0]);
  g?await openGuild(g.id,pg):pickerView()}
-document.addEventListener('input',e=>{if(e.target.id==='pq'){pq=e.target.value;cardsHtml()}if(e.target.id==='mq'){mq=e.target.value;clearTimeout(mt);mt=setTimeout(runSearch,300)}if(e.target.id==='ns'){term=e.target.value;$('#nav').innerHTML=navHtml()}if(e.target.id==='hq'){hq=e.target.value;helpGrid(false)}});
+document.addEventListener('input',e=>{if(e.target.id==='pq'){pq=e.target.value;cardsHtml()}if(e.target.id==='mq'){mq=e.target.value;clearTimeout(mt);mt=setTimeout(runSearch,300)}if(e.target.id==='ns'){term=e.target.value;$('#nav').innerHTML=navHtml()}if(e.target.id==='hq'){hq=e.target.value;helpGrid(false)}if(['annK','annT','annB'].includes(e.target.id))annPrev()});
 document.addEventListener('keydown',e=>{if(e.key==='/'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)&&$('#ns')){e.preventDefault();$('#ns').focus()}});
 app.onclick=async e=>{const b=e.target.closest('[data-act]');if(!b)return;const a=b.dataset.act,p='/api/guild/'+gid;
  if(a==='menu'){$('#shell').classList.toggle('open');return}
@@ -992,6 +1083,9 @@ app.onclick=async e=>{const b=e.target.closest('[data-act]');if(!b)return;const 
    await api(p+'/member',body);G=await api(p);G.checked=new Date().toLocaleString();show();return}
   if(a==='vtoggle'){G.verify=await api(p+'/verify',{enabled:!G.verify.enabled});show()}
   if(a==='vsave'||a==='vpost'){G.verify=await api(p+'/verify',{role:$('#vrole').value,member_role:$('#vmem').value,channel:$('#vch').value,post:a==='vpost'});show();$('#saved').textContent=a==='vpost'?'Saved and posted':'Saved'}
+  if(a==='annsend'){const t=$('#annT').value.trim(),m=$('#annB').value.trim();if(!t||!m){toast('Add a title and a message first.','bad');return}if(!confirm('Transmit this broadcast now?'))return;G.announce=await api(p+'/announce',{kind:$('#annK').value,title:t,body:m,ping:$('#annP').value,rewards:$('#annR').checked});show();toast('Broadcast transmitted','ok');return}
+  if(a==='annlaunch'){if(!confirm('Post the Nuke Guard 007 launch announcement with reward buttons?'))return;G.announce=await api(p+'/announce',{launch:true,ping:$('#annP').value});show();toast('Launch broadcast transmitted','ok');return}
+  if(a==='anncfg'){G.announce=await api(p+'/announce',{channel:$('#annCh').value,role:$('#annRole').value});show();$('#saved').textContent='Saved'}
   if(a==='vlock'){if(!confirm('Hide every channel except the verify channel from the Unverified role?'))return;G.verify=await api(p+'/verify',{lock:true});show()}
   if(a==='vsync'){if(!confirm('Remove Unverified from verified members and give it to everyone without the Verified role? If channels are locked, unverified members lose access.'))return;const r=await api(p+'/verify',{sync:true});G.verify=r;show();toast(r.sync_msg||'Done','ok')}
   if(a==='vunlock'){if(!confirm('Give Unverified members normal channel access again?'))return;G.verify=await api(p+'/verify',{unlock:true});show()}

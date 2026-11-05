@@ -179,6 +179,7 @@ DASH_SCOPES = {
     "verify": "Verification",
     "members": "Members, Warnings & Watchlist",
     "config": "Settings, Trusted, Channels & Limits",
+    "announce": "Announcements",
 }
 DASH_RANK = {"view": 1, "manage": 2}
 DASH_MAX_DELEGATES = 25
@@ -1169,6 +1170,7 @@ async def start_web_server():
 
 async def setup_hook():
     bot.add_view(VerifyPanel())  # keeps the Verify button working after restarts
+    bot.add_view(RewardsView())  # keeps the announcement reward buttons working after restarts
     bot.add_dynamic_items(ThreatButton)  # keeps threat-issue buttons working after restarts
     await start_web_server()
     try:
@@ -3020,6 +3022,12 @@ def help_pages(p: str):
             ("wyr", "Would You Rather, the whole channel votes"),
             ("scramble|mathrace|typerace", "group races: first to type it wins"),
         ]),
+        ("📡", "Announcements", [
+            ("announce", "open the broadcast control panel (Manage Server)"),
+            ("announce channel #channel", "where broadcasts are posted"),
+            ("announce role @role", "role used by the role ping option"),
+            ("announce launch", "post the Nuke Guard 007 launch with reward buttons"),
+        ]),
         ("👑", "Owner", [
             ("/set data centre", "bot owner: make this server the data centre"),
             ("gblacklist [add|remove] @user|id", "bot owner: global ban on sight"),
@@ -3329,6 +3337,11 @@ CHANGELOG = [
         "New game: `blackout @user` (alias `bo`), a two-player duel on a hidden 4x4 grid of bombs, charges, thieves, shields and scanners.",
         "The bot owner and server owner can now receive any role without Nuke Guard reverting it.",
         "The bot owner passes every command permission check and the role hierarchy checks.",
+    ]),
+    ("Announcements", [
+        "New `announce` control panel: pick Update, Alert, Event or Maintenance, set the ping, write it in a form, preview, then Transmit.",
+        "Broadcasts use the sci-fi style with an auto-numbered ID. `announce launch` posts the Nuke Guard 007 launch with 5/25 invite reward buttons.",
+        "New Announcements page in the dashboard with a live preview, channel and ping role settings and send history. It can be delegated like any other section.",
     ]),
 ]
 
@@ -5938,6 +5951,263 @@ async def games_cmd(ctx):
     p = get_guild_prefix(ctx.guild)
     await ctx.send(embed=gem("🎮 ARCADE", "\n".join(f"▸ `{p}{c}` ⟶ {d}" for c, d in GAME_LIST),
                              "Tip: run typing games in a channel marked safe (automod safe add) so spam checks stay out of the way"))
+
+
+# ---------------- futuristic announcements ----------------
+# Sci-fi broadcast embeds with a control panel (₹announce), reward buttons and a dashboard page (Announcements).
+ANN_TYPES = {
+    "update": ("UPDATE", "🟦", 0x00E5FF),
+    "alert": ("ALERT", "🟥", 0xFF4D7A),
+    "event": ("EVENT", "🟪", 0xB44CFF),
+    "maintenance": ("MAINTENANCE", "🟨", 0xFFC24A),
+}
+ANN_PINGS = ("none", "role", "everyone")
+ANN_PING_LABELS = {"none": "Ping: off", "role": "Ping: role", "everyone": "Ping: @everyone"}
+ANN_BAR = "▰" * 18
+
+
+def ann_cfg(guild_id: int) -> dict:
+    a = gcfg(guild_id).setdefault("announce", {})
+    a.setdefault("channel", None)   # where broadcasts are posted (None = the channel the command ran in)
+    a.setdefault("role", None)      # role used by the "role" ping option
+    a.setdefault("count", 0)        # broadcasts sent so far (drives the BROADCAST #0001 id)
+    a.setdefault("history", [])     # newest-first: {n, t, title, kind, by}
+    return a
+
+
+def ann_embed(kind: str, title: str, body: str, number: int, by_name: str, by_icon=None, fields=()) -> discord.Embed:
+    label, icon, color = ANN_TYPES[kind]
+    name = (bot.user.name if bot.user else "SENTINEL").upper()
+    e = discord.Embed(
+        title=f"{icon}  {title}"[:256],
+        description=f"```yaml\nBROADCAST: #{number:04d}\nTYPE: {label}\nSTATUS: LIVE\n```\n{body}\n\n`{ANN_BAR}`"[:4000],
+        color=discord.Color(color),
+        timestamp=discord.utils.utcnow(),
+    )
+    e.set_author(name=f"◤ {name} // SYSTEM BROADCAST ◢")
+    for n, v, inline in fields:
+        e.add_field(name=n, value=v, inline=inline)
+    e.set_footer(text=f"Transmitted by {by_name}", icon_url=by_icon)
+    return e
+
+
+async def ann_send(guild: discord.Guild, *, kind: str, title: str, body: str, ping: str = "none", by_name: str,
+                   by_icon=None, rewards: bool = False, fields=(), fallback=None):
+    """Post a broadcast. Used by the ₹announce panel and the dashboard. Returns (channel, number).
+    Raises ValueError (no channel), discord.Forbidden / discord.HTTPException (Discord refused)."""
+    a = ann_cfg(guild.id)
+    ch = guild.get_channel(a["channel"]) if a["channel"] else None
+    ch = ch or fallback
+    if ch is None:
+        raise ValueError("Set a broadcast channel first.")
+    n = a["count"] + 1
+    content, mentions = None, discord.AllowedMentions.none()
+    if ping == "everyone":
+        content, mentions = "@everyone", discord.AllowedMentions(everyone=True)
+    elif ping == "role" and a["role"]:
+        content, mentions = f"<@&{a['role']}>", discord.AllowedMentions(roles=[discord.Object(id=a["role"])])
+    await ch.send(content=content, embed=ann_embed(kind, title, body, n, by_name, by_icon, fields),
+                  view=RewardsView() if rewards else None, allowed_mentions=mentions)
+    a["count"] = n
+    a["history"].insert(0, {"n": n, "t": time.time(), "title": title[:80], "kind": kind, "by": by_name})
+    del a["history"][20:]
+    save_config()
+    return ch, n
+
+
+async def ann_launch(guild: discord.Guild, *, ping: str = "everyone", by_name: str, by_icon=None, fallback=None):
+    """The Nuke Guard 007 launch broadcast, with the reward buttons attached."""
+    fields = (
+        ("🎮 GAMES", f"**21 games** now online in **{guild.name}**", False),
+        ("🔹 5 INVITES", "Bot set up in **your server**", True),
+        ("👑 25 INVITES", "**Custom build bot** for you", True),
+        ("🛒 CREDIT SHOP", "Bots arriving **soon** 👀", False),
+    )
+    return await ann_send(
+        guild, kind="update", title="NUKE GUARD 007 IS ONLINE",
+        body="A new generation of protection and games just went live. 🤠\nTap the buttons below to explore the rewards.",
+        ping=ping, by_name=by_name, by_icon=by_icon, rewards=True, fields=fields, fallback=fallback)
+
+
+class RewardsView(discord.ui.View):
+    """Persistent reward buttons (registered in setup_hook so they survive restarts)."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="5 Invites", emoji="🔹", style=discord.ButtonStyle.primary, custom_id="ann:r5", row=0)
+    async def r5(self, interaction: discord.Interaction, button: discord.ui.Button):
+        e = discord.Embed(
+            title="🔹 5 INVITES REWARD", color=SCI_CYAN,
+            description=("Invite **5 people** and **Nuke Guard** gets set up in **your server**.\n\n"
+                         "• Anti-nuke + anti-raid protection\n• Full setup done for you\n"
+                         "• Logs, quarantine & spam protection\n\n**Claim:** reach 5 invites, then open a ticket."))
+        await interaction.response.send_message(embed=e, ephemeral=True)
+
+    @discord.ui.button(label="25 Invites", emoji="👑", style=discord.ButtonStyle.success, custom_id="ann:r25", row=0)
+    async def r25(self, interaction: discord.Interaction, button: discord.ui.Button):
+        e = discord.Embed(
+            title="👑 25 INVITES REWARD", color=SCI_AMBER,
+            description=("Invite **25 people** and get a **custom build bot** made for you.\n\n"
+                         "• Your own name & branding\n• Features picked by you\n"
+                         "• Built and delivered by the team\n\n**Claim:** reach 25 invites, then open a ticket."))
+        await interaction.response.send_message(embed=e, ephemeral=True)
+
+    @discord.ui.button(label="21 Games", emoji="🎮", style=discord.ButtonStyle.secondary, custom_id="ann:games", row=1)
+    async def games_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(
+            f"🎮 All **21 games** are online. Type `{px(interaction.guild)}games` to see them all.", ephemeral=True)
+
+    @discord.ui.button(label="Credit Shop", emoji="🛒", style=discord.ButtonStyle.secondary, custom_id="ann:shop", row=1)
+    async def shop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(
+            "🛒 Bots are being added to the **credit shop** soon. Keep your credits ready! 👀", ephemeral=True)
+
+    @discord.ui.button(label="My Invites", emoji="📨", style=discord.ButtonStyle.secondary, custom_id="ann:mine", row=2)
+    async def mine_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            invs = await interaction.guild.invites()
+        except discord.Forbidden:
+            return await interaction.response.send_message("I need **Manage Server** to count invites.", ephemeral=True)
+        total = sum(v.uses or 0 for v in invs if v.inviter and v.inviter.id == interaction.user.id)
+
+        def bar(n, goal):
+            f = min(n, goal) * 10 // goal
+            return "🟩" * f + "⬛" * (10 - f)
+
+        e = discord.Embed(title="📨 YOUR INVITES", color=SCI_CYAN)
+        e.add_field(name=f"🔹 5-invite reward ({min(total, 5)}/5)", value=bar(total, 5), inline=False)
+        e.add_field(name=f"👑 25-invite reward ({min(total, 25)}/25)", value=bar(total, 25), inline=False)
+        e.set_footer(text=f"Total invites: {total}")
+        await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+class AnnConfirm(discord.ui.View):
+    def __init__(self, panel: "AnnPanel", kind: str, title: str, body: str):
+        super().__init__(timeout=300)
+        self.panel, self.kind, self.title_, self.body = panel, kind, title, body
+
+    @discord.ui.button(label="Transmit", emoji="📡", style=discord.ButtonStyle.success)
+    async def send(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            ch, n = await ann_send(interaction.guild, kind=self.kind, title=self.title_, body=self.body,
+                                   ping=self.panel.ping, by_name=interaction.user.display_name,
+                                   by_icon=interaction.user.display_avatar.url, rewards=self.panel.rewards,
+                                   fallback=interaction.channel)
+        except (discord.Forbidden, discord.HTTPException, ValueError) as ex:
+            msg = str(ex) if isinstance(ex, ValueError) else "I can't post in that channel."
+            return await interaction.response.edit_message(content=f"❌ {msg}", embed=None, view=None)
+        await interaction.response.edit_message(content=f"✅ Broadcast **#{n:04d}** transmitted to {ch.mention}.",
+                                                embed=None, view=None)
+
+    @discord.ui.button(label="Cancel", emoji="✖️", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Broadcast cancelled.", embed=None, view=None)
+
+
+class AnnModal(discord.ui.Modal, title="Compose Broadcast"):
+    head = discord.ui.TextInput(label="Title", max_length=80, placeholder="Big update incoming")
+    body = discord.ui.TextInput(label="Message", style=discord.TextStyle.paragraph, max_length=1800,
+                                placeholder="Write your announcement here...")
+
+    def __init__(self, panel: "AnnPanel"):
+        super().__init__()
+        self.panel = panel
+
+    async def on_submit(self, interaction: discord.Interaction):
+        n = ann_cfg(interaction.guild.id)["count"] + 1
+        preview = ann_embed(self.panel.kind, str(self.head), str(self.body), n, interaction.user.display_name,
+                            interaction.user.display_avatar.url)
+        await interaction.response.send_message(
+            "👀 **Preview.** Transmit it?", embed=preview,
+            view=AnnConfirm(self.panel, self.panel.kind, str(self.head), str(self.body)), ephemeral=True)
+
+
+class AnnPanel(discord.ui.View):
+    def __init__(self, ctx):
+        super().__init__(timeout=300)
+        self.ctx, self.kind, self.ping, self.rewards = ctx, "update", "none", False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.ctx.author.id:
+            await interaction.response.send_message("This panel isn't yours.", ephemeral=True)
+            return False
+        return True
+
+    def embed(self) -> discord.Embed:
+        label, icon, color = ANN_TYPES[self.kind]
+        a = ann_cfg(self.ctx.guild.id)
+        ch = f"<#{a['channel']}>" if a["channel"] else "this channel"
+        return discord.Embed(
+            title="◤ BROADCAST CONTROL PANEL ◢", color=discord.Color(color),
+            description=(f"```yaml\nTYPE: {label}\nPING: {self.ping.upper()}\nREWARD BUTTONS: {'ON' if self.rewards else 'OFF'}\n"
+                         f"TOTAL SENT: {a['count']}\n```Target: {ch}\nPick a type, set the ping, then press **Compose**."))
+
+    @discord.ui.select(placeholder="Broadcast type", options=[
+        discord.SelectOption(label="Update", value="update", emoji="🟦"),
+        discord.SelectOption(label="Alert", value="alert", emoji="🟥"),
+        discord.SelectOption(label="Event", value="event", emoji="🟪"),
+        discord.SelectOption(label="Maintenance", value="maintenance", emoji="🟨"),
+    ])
+    async def pick(self, interaction: discord.Interaction, select: discord.ui.Select):
+        self.kind = select.values[0]
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Ping: off", emoji="🔔", style=discord.ButtonStyle.secondary)
+    async def ping_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.ping = ANN_PINGS[(ANN_PINGS.index(self.ping) + 1) % len(ANN_PINGS)]
+        if self.ping == "role" and not ann_cfg(interaction.guild.id)["role"]:
+            self.ping = "everyone"  # no ping role set yet, skip that step
+        button.label = ANN_PING_LABELS[self.ping]
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Reward buttons: off", emoji="🎁", style=discord.ButtonStyle.secondary)
+    async def rewards_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.rewards = not self.rewards
+        button.label = f"Reward buttons: {'on' if self.rewards else 'off'}"
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Compose", emoji="✍️", style=discord.ButtonStyle.primary, row=2)
+    async def compose(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(AnnModal(self))
+
+
+@bot.group(name="announce", aliases=["broadcast"], invoke_without_command=True,
+           help="Open the broadcast control panel.  ₹announce")
+@commands.guild_only()
+@owner_perms(manage_guild=True)
+async def announce(ctx):
+    panel = AnnPanel(ctx)
+    await ctx.send(embed=panel.embed(), view=panel)
+
+
+@announce.command(name="channel", help="Where broadcasts are posted.  ₹announce channel #channel")
+async def announce_channel(ctx, channel: discord.TextChannel):
+    ann_cfg(ctx.guild.id)["channel"] = channel.id
+    save_config()
+    await ctx.send(f"✅ Broadcasts will be transmitted to {channel.mention}.")
+
+
+@announce.command(name="role", help="Role used by the role ping option.  ₹announce role @role")
+async def announce_role(ctx, role: discord.Role):
+    ann_cfg(ctx.guild.id)["role"] = role.id
+    save_config()
+    await ctx.send(f"✅ Role ping set to **{role.name}**.")
+
+
+@announce.command(name="launch", aliases=["007"], help="Post the Nuke Guard 007 launch broadcast with reward buttons.  ₹announce launch")
+async def announce_launch(ctx):
+    try:
+        await ann_launch(ctx.guild, by_name=ctx.author.display_name, by_icon=ctx.author.display_avatar.url,
+                         fallback=ctx.channel)
+    except discord.Forbidden:
+        return await ctx.send("❌ I can't post in the broadcast channel.")
+    except (discord.HTTPException, ValueError) as ex:
+        return await ctx.send(f"❌ {ex}")
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
 
 
 # ---------------- error handling ----------------
