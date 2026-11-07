@@ -1168,8 +1168,8 @@ async def health(request):
 
 async def start_web_server():
     app = web.Application()
-    app.router.add_get("/", health)
-    app.router.add_get("/health", health)
+    app.router.add_get("/health", health)  # plain text, for Render's health check
+    dashboard.landing_setup(app, bot, globals())  # landing page at /
     dashboard.setup(app, bot, globals())
     runner = web.AppRunner(app)
     await runner.setup()
