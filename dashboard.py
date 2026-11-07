@@ -978,6 +978,7 @@ function up(s){const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.flo
  $('#owner .lead').textContent='The person behind '+nm+'.';
 }catch(e){T($('#st'),'OFFLINE')}})();
 T($('#yr'),new Date().getFullYear());
+$$('.dashbtn').forEach(x=>x.addEventListener('click',()=>{try{sessionStorage.setItem('seenHome','1')}catch(_){}}));
 const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.12});$$('.rv').forEach(e=>io.observe(e));
 let typed=false;new IntersectionObserver((es,ob)=>{if(es[0].isIntersecting&&!typed){typed=true;ob.disconnect();$$('#tb .ln').forEach((l,i)=>setTimeout(()=>l.classList.add('on'),i*650))}},{threshold:.25}).observe($('#tb'));
 addEventListener('scroll',()=>$('#dock').classList.toggle('show',scrollY>420),{passive:true});
@@ -1273,6 +1274,7 @@ nav button.on::before{animation:glowp 2.4s ease-in-out infinite}
 .aurora{transform:translate3d(var(--ox,0px),var(--oy,0px),0);transition:transform .2s linear}
 </style></head><body><div class="aurora"><i></i><i></i><i></i></div><canvas id="fx"></canvas><div id="bar"></div><div id="toasts"></div><div id="app"></div>
 <script>
+try{if(!location.hash&&!sessionStorage.getItem('seenHome')){sessionStorage.setItem('t','1');location.replace('/')}}catch(e){}
 const $=s=>document.querySelector(s),app=$('#app');let ME,G,gid,page='summary',timer,scanCache='',term='',pq='',mq='',mt;
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const P={shield:'<path d="M12 3l7 3v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6z"/>',alert:'<path d="M12 3l7 3v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6z"/><path d="M12 8v4M12 15h.01"/>',
@@ -1316,7 +1318,7 @@ function cardsHtml(){const f=favs(),t=pq.toLowerCase();
  <button class="mg" data-act="open" data-id="${g.id}">Manage server ${ic('arrow')}</button></div>`).join(''):'<p class="mut">No servers match.</p>';stagger($('#cards'))}
 function pickerView(){clearInterval(timer);history.replaceState(null,'','#');
  app.innerHTML=`<div class="wrap"><div class="eyebrow">COMMAND CENTER</div><h1 class="big">Choose a server</h1><p class="sub">Select a community you can manage.</p>
- <div class="btns"><button data-act="refresh">${ic('refresh')} Refresh</button><a class="btn" href="/dashboard/logout">${ic('out')} Sign out</a></div><hr>
+ <div class="btns"><button data-act="refresh">${ic('refresh')} Refresh</button><a class="btn" href="/">${ic('compass')} Home &amp; About</a><a class="btn" href="/dashboard/logout">${ic('out')} Sign out</a></div><hr>
  <section class="panel" style="margin-top:0"><h2 class="h2">Your communities</h2><p class="sub">Favorites stay at the top on this browser.</p>
  <label class="search">${ic('search')}<input id="pq" type="text" placeholder="Search servers…" value="${esc(pq)}" autocomplete="off"></label>
  <div class="count">${ic('cog')} Servers <span class="badge" id="cnt"></span></div><div class="cards" id="cards"></div></section></div>`;cardsHtml();setTimeout(()=>{const c=$('#cards');if(c)c.classList.add('re')},900)}
@@ -1495,7 +1497,7 @@ function typeBoot(){const el=$('#boot');if(!el)return;const L=['> initialising s
  if(reduced){el.textContent=L.join('\n');return}
  let li=0,ci=0;(function step(){if(!$('#boot')||li>=L.length)return;const line=L[li];ci++;el.textContent=L.slice(0,li).join('\n')+(li?'\n':'')+line.slice(0,ci);
   if(ci>=line.length){li++;ci=0;setTimeout(step,260)}else setTimeout(step,28)})()}
-function loginView(){app.innerHTML=`<div class="panel login"><div class="ring">${ic('shield')}</div><h1 class="glitch">Command Center</h1><p class="sub">Sign in with the Discord account you moderate with.</p><div class="boot" id="boot"></div><p><a class="btn pri" href="/dashboard/login">Sign in with Discord</a></p></div>`;typeBoot()}
+function loginView(){app.innerHTML=`<div class="panel login"><div class="ring">${ic('shield')}</div><h1 class="glitch">Command Center</h1><p class="sub">Sign in with the Discord account you moderate with.</p><div class="boot" id="boot"></div><p><a class="btn pri" href="/dashboard/login">Sign in with Discord</a> <a class="btn" href="/">Home &amp; About</a></p></div>`;typeBoot()}
 /* ---------- help centre ---------- */
 PAGES.help=()=>head('Help Centre','Every command in one place. Search, filter by module, click a card to copy it.')+
  `<div class="tiles" id="htiles"><div>Modules<b>—</b></div><div>Commands<b>—</b></div><div>Slash<b>—</b></div><div>Prefix<b>${esc(G.prefix)}</b></div></div>
