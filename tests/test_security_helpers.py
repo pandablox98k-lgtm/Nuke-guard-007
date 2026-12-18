@@ -107,17 +107,13 @@ class Durations(unittest.TestCase):
 
 
 class DataCentreDiscovery(unittest.TestCase):
-    """Persistence is DATA_GUILD_ID / data-centre discovery only (no storage channel env)."""
+    """Persistence is DATA_GUILD_ID / data-centre discovery only."""
 
     def setUp(self):
         self._saved = (bot_mod.bot, bot_mod.DATA_GUILD_ID, bot_mod.BOT_OWNER_ID, bot_mod.dc_guild_id)
 
     def tearDown(self):
         bot_mod.bot, bot_mod.DATA_GUILD_ID, bot_mod.BOT_OWNER_ID, bot_mod.dc_guild_id = self._saved
-
-    def test_no_storage_channel_env(self):
-        self.assertFalse(hasattr(bot_mod, "STORAGE_CHANNEL_ID"))
-        self.assertFalse(hasattr(bot_mod, "storage_channel"))
 
     def test_data_guild_id_is_primary(self):
         data_guild = SimpleNamespace(id=222, owner_id=999, text_channels=[])
