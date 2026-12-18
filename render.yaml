@@ -1,0 +1,25 @@
+# Render free web service. In the Render dashboard: New > Blueprint, pick this repo,
+# then fill in the secret env vars (marked sync: false) when prompted.
+services:
+  - type: web
+    name: nuke-guard-007
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python antiraid_bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: BOT_OWNER_ID
+        sync: false
+      - key: STORAGE_CHANNEL_ID
+        sync: false
+      - key: DASHBOARD_URL
+        sync: false
+      - key: DASHBOARD_SECRET
+        sync: false
+      - key: DISCORD_CLIENT_SECRET
+        sync: false

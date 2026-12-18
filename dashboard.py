@@ -59,6 +59,24 @@ def _read(token):
         return None
 
 
+SEC_HEADERS = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+               "Referrer-Policy": "no-referrer", "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+               "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"}
+
+
+@web.middleware
+async def _sec_headers(req, handler):
+    try:
+        resp = await handler(req)
+    except web.HTTPException as e:  # redirects/errors get the headers too
+        for k, v in SEC_HEADERS.items():
+            e.headers.setdefault(k, v)
+        raise
+    for k, v in SEC_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    return resp
+
+
 def setup(app, bot, ns):
     """Register dashboard routes on the bot's aiohttp app. `ns` = the bot module's globals()."""
     if not (BASE and SECRET and CLIENT_SECRET):
@@ -103,7 +121,22 @@ def setup(app, bot, ns):
         return inner
 
     # ---- login flow ----
+    _login_hits = {}
+
+    def _rate_limited(req):
+        now, ip = time.time(), req.headers.get("X-Forwarded-For", req.remote or "?").split(",")[0].strip()
+        hits = [t for t in _login_hits.get(ip, []) if now - t < 300]
+        hits.append(now)
+        _login_hits[ip] = hits
+        if len(_login_hits) > 1000:  # bound memory on a small free instance
+            _login_hits.clear()
+        return len(hits) > 20
+
     async def login(req):
+        if _rate_limited(req):
+            return web.Response(text="Too many login attempts. Wait a few minutes.", status=429)
+        if not (os.environ.get("DISCORD_CLIENT_ID") or bot.user):
+            return web.Response(text="Bot is still starting up. Refresh in a few seconds.", status=503)
         st = secrets.token_urlsafe(16)
         r = web.HTTPFound("https://discord.com/oauth2/authorize?" + urlencode({
             "client_id": os.environ.get("DISCORD_CLIENT_ID") or bot.user.id, "redirect_uri": redirect,
@@ -112,6 +145,8 @@ def setup(app, bot, ns):
         raise r
 
     async def callback(req):
+        if _rate_limited(req):
+            return web.Response(text="Too many login attempts. Wait a few minutes.", status=429)
         state, code = req.query.get("state", ""), req.query.get("code")
         if not code or not hmac.compare_digest(state.encode(), req.cookies.get("dst", "x").encode()):
             raise web.HTTPFound("/dashboard")
@@ -464,7 +499,7 @@ def setup(app, bot, ns):
         if cid.isdigit() and any(c.id == int(cid) for c in guild.text_channels):
             g["log_channel"] = int(cid)
         pfx = str(body.get("prefix", "")).strip()
-        if 0 < len(pfx) <= 5 and " " not in pfx:
+        if 0 < len(pfx) <= 5 and not any(c.isspace() for c in pfx) and "`" not in pfx and not pfx.startswith("<"):
             g["prefix"] = None if pfx == ns["PREFIX"] else pfx
         g["exempt_staff"] = bool(body.get("exempt_staff"))
         ns["save_config"]()
@@ -672,6 +707,8 @@ def setup(app, bot, ns):
         if not m:
             return bad("That member isn't in the server.")
         if act == "clearwarns":
+            if (err := can_touch(s["uid"], guild, m)):
+                return bad(err)
             g["warns"].pop(uid, None)
             ns["save_config"]()
             await ns["threat"](guild, "🧹 Warnings cleared", f"**User:** {m.mention}\n**By:** {who}",
@@ -759,6 +796,8 @@ def setup(app, bot, ns):
                 out.append({"emoji": e, "title": t, "secure": False, "rows": rows})
         return web.json_response(out)
 
+    if _sec_headers not in app.middlewares:
+        app.middlewares.append(_sec_headers)
     r = app.router
     r.add_get("/dashboard", page)
     r.add_get("/dashboard/login", login)
@@ -1017,7 +1056,7 @@ def landing_setup(app, bot, ns):
         u, lat = bot.user, bot.latency
         cid = os.environ.get("DISCORD_CLIENT_ID") or (u.id if u else "")
         invite = os.environ.get("BOT_INVITE_URL") or (
-            f"https://discord.com/oauth2/authorize?client_id={cid}&permissions=8&scope=bot+applications.commands" if cid else "")
+            f"https://discord.com/oauth2/authorize?client_id={cid}&permissions=1100324662422&scope=bot+applications.commands" if cid else "")
         try:
             games = len(ns["_all_games"]())
         except Exception:
@@ -1040,6 +1079,8 @@ def landing_setup(app, bot, ns):
     async def landing(req):
         return web.Response(text=LANDING, content_type="text/html", headers={"Cache-Control": "no-cache"})
 
+    if _sec_headers not in app.middlewares:
+        app.middlewares.append(_sec_headers)
     app.router.add_get("/", landing)
     app.router.add_get("/api/about", about)
 
@@ -1272,6 +1313,10 @@ nav button.on::before{animation:glowp 2.4s ease-in-out infinite}
 .sweep{position:fixed;left:0;right:0;top:0;height:160px;z-index:2;pointer-events:none;mix-blend-mode:screen;background:linear-gradient(180deg,transparent,rgba(255,107,53,.08) 70%,rgba(255,107,53,.5) 99%,transparent);animation:sweep 1s cubic-bezier(.5,0,.3,1) forwards}
 @keyframes sweep{from{transform:translateY(-160px)}to{transform:translateY(100vh);opacity:0}}
 .aurora{transform:translate3d(var(--ox,0px),var(--oy,0px),0);transition:transform .2s linear}
+/* a11y + touch polish */
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:6px}
+button,.btn,input,select{min-height:40px}
+@media(max-width:640px){main{padding:18px 14px calc(40px + env(safe-area-inset-bottom,0px))}.panel{padding:16px}.cards{grid-template-columns:1fr}h1{font-size:26px}}
 </style></head><body><div class="aurora"><i></i><i></i><i></i></div><canvas id="fx"></canvas><div id="bar"></div><div id="toasts"></div><div id="app"></div>
 <script>
 try{if(!location.hash&&!sessionStorage.getItem('seenHome')){sessionStorage.setItem('t','1');location.replace('/')}}catch(e){}
@@ -1305,8 +1350,8 @@ const ANNC={update:'#ff6b35',alert:'#ff4d7a',event:'#ff2e93',maintenance:'#ffc24
 function annPrev(){const k=$('#annK'),t=$('#annT'),b=$('#annB'),el=$('#annPrev');if(!k||!el)return;const A=G.announce,ty=A.types[k.value],n=A.count+1,bn=((ME.bot&&ME.bot.name)||'NUKE GUARD').toUpperCase();
  el.style.setProperty('--bc',ANNC[k.value]);
  el.innerHTML=`<div class="bch">◤ ${esc(bn)} // SYSTEM BROADCAST ◢</div><div class="bct">${ty[1]} ${esc(t.value||'Your title here')}</div><pre class="bcm">BROADCAST: #${String(n).padStart(4,'0')}\nTYPE: ${ty[0]}\nSTATUS: LIVE</pre><div class="bcb">${esc(b.value||'Your message appears here.')}</div><div class="bcl">${'▰'.repeat(18)}</div>`}
-async function api(p,body){busy(1);try{const r=await fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json','X-Dash':'1'},body:JSON.stringify(body)}:{});
- if(r.status===401)throw{login:1};const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);return j}finally{busy(-1)}}
+async function api(p,body){busy(1);try{let r;try{r=await fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json','X-Dash':'1'},body:JSON.stringify(body)}:{});
+ }catch(e){throw new Error('Network problem - the bot may be waking up (free hosting sleeps). Wait ~30s and retry.')}if(r.status===401)throw{login:1};const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);return j}finally{busy(-1)}}
 function favs(){try{return JSON.parse(localStorage.getItem('fav')||'[]')}catch(e){return[]}}
 function toggleFav(id){const f=favs(),i=f.indexOf(id);i<0?f.push(id):f.splice(i,1);try{localStorage.setItem('fav',JSON.stringify(f))}catch(e){}}
 /* ---------- server picker ---------- */
