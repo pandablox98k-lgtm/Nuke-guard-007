@@ -464,7 +464,7 @@ def setup(app, bot, ns):
         if cid.isdigit() and any(c.id == int(cid) for c in guild.text_channels):
             g["log_channel"] = int(cid)
         pfx = str(body.get("prefix", "")).strip()
-        if 0 < len(pfx) <= 5 and " " not in pfx:
+        if 0 < len(pfx) <= 5 and not any(c.isspace() for c in pfx) and "`" not in pfx and not pfx.startswith("<"):
             g["prefix"] = None if pfx == ns["PREFIX"] else pfx
         g["exempt_staff"] = bool(body.get("exempt_staff"))
         ns["save_config"]()
@@ -672,6 +672,8 @@ def setup(app, bot, ns):
         if not m:
             return bad("That member isn't in the server.")
         if act == "clearwarns":
+            if (err := can_touch(s["uid"], guild, m)):
+                return bad(err)
             g["warns"].pop(uid, None)
             ns["save_config"]()
             await ns["threat"](guild, "🧹 Warnings cleared", f"**User:** {m.mention}\n**By:** {who}",

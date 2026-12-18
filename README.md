@@ -1,13 +1,15 @@
 # Anti-Raid Bot
 
 A Discord moderation bot that stops invite spam, flooding, duplicate spam and mass pings,
-mutes offenders, clears their recent messages and posts every threat to a log channel.
+raises a moderator review issue for offenders (with Mute / Clear / Warn / Ban buttons),
+locks the server down during a real raid, and posts every threat to a log channel.
 
 ## Setup
 1. Create a bot at the [Discord Developer Portal](https://discord.com/developers/applications).
    Enable **Message Content Intent** and **Server Members Intent**.
-2. Invite it with the `bot` **and `applications.commands`** scopes and these permissions: Manage Messages, Moderate Members, Kick Members,
-   Ban Members, Manage Roles, Manage Channels, View Channels, Send Messages, Embed Links.
+2. Invite it with the `bot` **and `applications.commands`** scopes and these permissions: View Audit Log, Manage Messages, Moderate Members, Kick Members,
+   Ban Members, Manage Roles, Manage Channels, Manage Webhooks, View Channels, Send Messages,
+   Embed Links, Attach Files, Read Message History.
 3. Place the bot's role **above** the roles it needs to mute or manage.
 4. `cp .env.example .env` and paste your token.
 5. `pip install -r requirements.txt`
@@ -27,14 +29,16 @@ mutes offenders, clears their recent messages and posts every threat to a log ch
 
 **Raid lockdown:** when a raid is detected (8 joins in 10s, or 3 different users auto-punished within 60s) the bot locks every channel @everyone can talk in (the log channel is skipped) and posts to the threat log. Lift it with `/antiraid unlock`.
 
-Offenders are muted for 60 minutes and their last 10 minutes of messages are deleted.
-Staff and `₹trust`ed members are exempt. Tune everything in the config block at the top of `antiraid_bot.py`.
+A single offender raises a review issue for moderators (nothing automatic). During a real raid
+(3+ different users flagged in 60s, or a join burst) raiders are auto-muted for 60 minutes and
+their last 10 minutes of messages are deleted. Administrators, the server/bot owner and
+`₹trust`ed members are exempt; other staff only if `₹automod exemptstaff on` is set. Tune everything in the config block at the top of `antiraid_bot.py`.
 
 ## Commands (prefix `₹`)
 | Command | Permission |
 |---|---|
-| `/antiraid enable` / `/antiraid disable` | Manage Server |
-| `/antiraid` (status) / `/antiraid lockdown` / `/antiraid unlock` | Manage Server |
+| `/antiraid enable` / `/antiraid disable` | Server owner / bot owner |
+| `/antiraid` (status) / `/antiraid lockdown` / `/antiraid unlock` | Server owner / bot owner |
 | `₹setlog #channel` | Manage Server |
 | `₹mute @user [minutes] [reason]` / `₹unmute @user` | Moderate Members |
 | `₹kick @user [reason]` | Kick Members |
@@ -55,9 +59,9 @@ Staff and `₹trust`ed members are exempt. Tune everything in the config block a
 | `₹help` | everyone |
 
 **Quarantine:** strips a member's roles (saved), gives them a `Quarantined` role that hides every channel except the appeal channel, and re-applies it if they leave and rejoin. `₹unquarantine` restores their roles. The bot needs Manage Roles and its role must be above the roles it strips.
-**Warnings:** at `WARN_MUTE_AT` warnings (default 3) the member is auto-muted.
+**Warnings:** at `WARN_MUTE_AT` warnings (default 3) moderators are pinged to review.
 
-Never commit your token. `.env` and `config.json` are already in `.gitignore`.
+Never commit your token. `.env`, `config.py` and `config.json` are already in `.gitignore`.
 
 ## Deploy on Render (Web Service)
 1. Push this folder to GitHub.
@@ -82,7 +86,8 @@ in a private Discord channel, so it survives Render restarts. No database needed
 5. In Render -> Environment add `STORAGE_CHANNEL_ID` with that ID and redeploy.
 
 The bot keeps one message per server with a small JSON file attached. Don't delete or chat in that channel.
-Without `STORAGE_CHANNEL_ID` it falls back to a local `config.json`, which Render wipes on restart.
+Without `STORAGE_CHANNEL_ID` (or a data centre set up with `/set data centre`) it falls back to a
+local `config.py`, which Render wipes on restart.
 
 ## Nuke Guard (merged in)
 Audit-log based anti-nuke, **ON by default**. If one member (not the server/bot owner) deletes/creates too many channels, roles, webhooks, bans, kicks or adds bots inside the window, the bot strips their dangerous roles, bans them, and posts to the threat log. Actions done by the bot itself (e.g. `₹ban`, lockdown, quarantine) never count.
@@ -94,8 +99,12 @@ Extra setup: set `BOT_OWNER_ID` (your Discord user ID) and make sure the bot's r
 | `/antinuke status` / `enable` / `disable` | Server owner / bot owner |
 | `/antinuke threshold <action> <count> <window>` | Server owner / bot owner |
 | `/antinuke backup` / `restore-preview` / `restore-approve` | Server owner / bot owner |
-| `/antinuke setchannel #channel` | Server owner / bot owner |
 | `/whitelist add\|remove\|check\|list` | Owner or whitelist manager |
 | `/whitelist manager add\|remove\|list` | Server owner / bot owner |
 
-Whitelisted users still trigger an alert but aren't punished. Nuke Guard keeps its own data in an auto-created private `#nukeguard-data` channel (separate from `STORAGE_CHANNEL_ID`).
+Whitelisted users still trigger an alert but aren't punished. Dangerous role grants and role
+permission escalations by non-whitelisted users are reverted immediately and the executor is
+stripped of dangerous roles; an unapproved bot addition is kicked straight back out. Slow
+"drip" attacks that stay under the burst thresholds still trip a 5-minute cumulative limit.
+Nuke Guard keeps its own data in the data centre, or an auto-created private `#nukeguard-data`
+channel in the server.

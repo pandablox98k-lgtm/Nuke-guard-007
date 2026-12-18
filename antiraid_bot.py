@@ -59,7 +59,15 @@ except ImportError:
 PREFIX = "₹"
 
 # Your Discord user ID (env BOT_OWNER_ID): always protected by Nuke Guard, can manage it in every server.
-BOT_OWNER_ID = int(os.environ.get("BOT_OWNER_ID", "0") or 0)
+def _env_int(name: str, default: int = 0) -> int:
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        logging.warning("%s is not a number - ignoring it", name)
+        return default
+
+
+BOT_OWNER_ID = _env_int("BOT_OWNER_ID")
 
 # Invite spam
 INVITE_LIMIT = 2              # invite messages inside the window before a mute
@@ -286,16 +294,16 @@ def from_py(raw) -> object:
 
 
 def load_config() -> dict:
-    try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            return from_py(f.read())
-    except (FileNotFoundError, ValueError):
-        pass
-    try:  # old config.json from the previous version
-        with open("config.json", "r", encoding="utf-8") as f:
-            return from_py(f.read())
-    except (FileNotFoundError, ValueError):
-        return {}
+    for path in (CONFIG_FILE, "config.json"):  # config.json = previous version
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = from_py(f.read())
+        except (FileNotFoundError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+        logging.warning("%s does not contain a settings dict - ignoring it", path)
+    return {}
 
 
 storage_channel = None   # legacy single storage channel (STORAGE_CHANNEL_ID)
@@ -347,6 +355,11 @@ def dc_discover() -> None:
             return
         logging.warning("DATA_GUILD_ID is set but the bot is not in that server")
     for g in bot.guilds:
+        # Anyone can put the marker in a channel topic. Only trust it in a server the
+        # bot owner owns, otherwise a hostile server could become the "data centre"
+        # and receive every other server's settings. Set DATA_GUILD_ID to override.
+        if BOT_OWNER_ID and g.owner_id != BOT_OWNER_ID:
+            continue
         for c in g.text_channels:
             if c.topic and DC_MARKER in c.topic:
                 dc_guild_id = g.id
@@ -743,6 +756,7 @@ async def _write_storage():
     while save_dirty:
         await asyncio.sleep(1)  # batch bursts of changes (e.g. during a lockdown)
         save_dirty = False
+        failed = False
         for gid, data in list(cfg.items()):
             if not str(gid).isdigit() or (dc_active() and int(gid) == dc_guild_id):
                 continue
@@ -755,8 +769,9 @@ async def _write_storage():
                 else:
                     await _legacy_write(gid, payload)
                 saved_cache[gid] = payload
-            except discord.HTTPException:
-                logging.exception("Storage save failed for guild %s (will retry on next change)", gid)
+            except Exception:
+                logging.exception("Storage save failed for guild %s (retrying in 30s)", gid)
+                failed = True
                 continue
             if dc_active():
                 try:
@@ -769,6 +784,9 @@ async def _write_storage():
                 await dc_publish_index()
             except Exception:
                 logging.exception("Data centre sort failed")
+        if failed:
+            save_dirty = True  # keep retrying: a dropped save is lost settings on restart
+            await asyncio.sleep(30)
 
 
 def save_config():
@@ -779,8 +797,10 @@ def save_config():
         if save_task is None or save_task.done():
             save_task = asyncio.get_running_loop().create_task(_write_storage())
     else:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        tmp = CONFIG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             f.write(to_py(cfg))
+        os.replace(tmp, CONFIG_FILE)  # atomic: a crash mid-write can't corrupt settings
 
 
 async def init_storage():
@@ -788,7 +808,9 @@ async def init_storage():
     global storage_channel
     dc_discover()
     if STORAGE_CHANNEL_ID:
-        storage_channel = await bot.fetch_channel(int(STORAGE_CHANNEL_ID))
+        storage_channel = await bot.fetch_channel(int(STORAGE_CHANNEL_ID)) if STORAGE_CHANNEL_ID.isdigit() else None
+        if STORAGE_CHANNEL_ID and not STORAGE_CHANNEL_ID.isdigit():
+            logging.warning("STORAGE_CHANNEL_ID is not a number - ignoring it")
     loaded = 0
     if dc_active():
         for ch in dc_guild().text_channels:
@@ -1092,7 +1114,9 @@ async def punish(member: discord.Member, reason: str, trigger: str = "", channel
     prune(dq, RAID_PUNISH_WINDOW, key=lambda x: x[0])
     users = {uid for _, uid in dq}
     if len(users) >= RAID_PUNISH_LIMIT or gcfg(guild.id)["locked"]:
-        asyncio.create_task(raid_response(guild, users | {member.id}))
+        raid_users = users | {member.id}
+        dq.clear()  # one raid = one response; fresh offences start a fresh count
+        asyncio.create_task(raid_response(guild, raid_users))
         return
     if member.is_timed_out():
         return  # a moderator already dealt with them
@@ -1110,8 +1134,11 @@ MENTION_RE = re.compile(r"<@[!&]?\d+>")
 
 
 def count_mentions(message: discord.Message) -> int:
-    """Every mention counts. discord.py's message.mentions de-duplicates, so '@x@x@x@x' would count as 1."""
-    return max(len(MENTION_RE.findall(message.content)), len(message.mentions) + len(message.role_mentions))
+    """Every mention counts. discord.py's message.mentions de-duplicates, so '@x@x@x@x' would count as 1.
+    @everyone/@here ping the whole server, so each one counts as a full mass-mention on its own."""
+    everyone = len(re.findall(r"@(everyone|here)\b", message.content))
+    base = max(len(MENTION_RE.findall(message.content)), len(message.mentions) + len(message.role_mentions))
+    return base + everyone * MENTION_LIMIT
 
 
 def is_safe_channel(ch) -> bool:
@@ -1173,7 +1200,7 @@ async def start_web_server():
     dashboard.setup(app, bot, globals())
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get("PORT", 10000))
+    port = _env_int("PORT", 10000) or 10000
     await web.TCPSite(runner, "0.0.0.0", port).start()
     logging.info("Health server listening on port %s", port)
 
@@ -1204,7 +1231,9 @@ async def lockdown_guild(guild: discord.Guild, reason: str) -> int:
         everyone = guild.default_role
         log_ch = get_log_channel(guild)
         locked = dict(g["locked"])
-        for ch in guild.text_channels:
+        for ch in guild.channels:
+            if not isinstance(ch, (discord.TextChannel, discord.ForumChannel)):
+                continue
             if (log_ch and ch.id == log_ch.id) or str(ch.id) in locked:
                 continue
             if not ch.permissions_for(everyone).send_messages:
@@ -1228,11 +1257,11 @@ async def lift_lockdown(guild: discord.Guild) -> int:
     """Restore every channel locked by lockdown_guild. Returns channels restored."""
     g = gcfg(guild.id)
     everyone = guild.default_role
-    restored = 0
+    restored, still_locked = 0, {}
     for cid, prev in list(g["locked"].items()):
         ch = guild.get_channel(int(cid))
         if not ch:
-            continue
+            continue  # channel is gone, nothing to restore
         ow = ch.overwrites_for(everyone)
         ow.send_messages = prev
         try:
@@ -1241,8 +1270,8 @@ async def lift_lockdown(guild: discord.Guild) -> int:
             )
             restored += 1
         except discord.HTTPException:
-            pass
-    g["locked"] = {}
+            still_locked[cid] = prev  # keep the record so a later unlock can retry
+    g["locked"] = still_locked
     save_config()
     return restored
 
@@ -2162,18 +2191,27 @@ async def serverinfo(ctx):
 # --------------------------------------------------------------------------
 A = discord.AuditLogAction
 ACTIONS = {
-    A.channel_delete: ("channelDelete", "Channel deletion", 3, 5),
-    A.channel_create: ("channelCreate", "Channel creation", 5, 5),
+    A.channel_delete: ("channelDelete", "Channel deletion", 3, 10),
+    A.channel_create: ("channelCreate", "Channel creation", 5, 10),
     A.channel_update: ("channelUpdate", "Channel update", 5, 10),
-    A.role_delete: ("roleDelete", "Role deletion", 3, 5),
-    A.role_create: ("roleCreate", "Role creation", 5, 5),
+    # Permission-overwrite edits are their own audit actions: without these, an attacker
+    # could grant @everyone (or themselves) access/permissions channel by channel unseen.
+    A.overwrite_create: ("overwriteUpdate", "Channel permission overwrite", 5, 10),
+    A.overwrite_update: ("overwriteUpdate", "Channel permission overwrite", 5, 10),
+    A.overwrite_delete: ("overwriteUpdate", "Channel permission overwrite", 5, 10),
+    A.role_delete: ("roleDelete", "Role deletion", 3, 10),
+    A.role_create: ("roleCreate", "Role creation", 5, 10),
     A.role_update: ("roleUpdate", "Role update", 3, 10),
-    A.ban: ("memberBan", "Member ban", 3, 10),
-    A.kick: ("memberKick", "Member kick", 3, 10),
-    A.webhook_create: ("webhookCreate", "Webhook creation", 3, 10),
+    A.ban: ("memberBan", "Member ban", 3, 30),
+    A.kick: ("memberKick", "Member kick", 3, 30),
+    A.member_prune: ("memberPrune", "Member prune", 1, 300),
+    A.webhook_create: ("webhookCreate", "Webhook creation", 2, 30),
     A.webhook_delete: ("webhookDelete", "Webhook deletion", 3, 10),
     A.webhook_update: ("webhookUpdate", "Webhook update", 3, 10),
-    A.bot_add: ("botAdd", "Bot addition", 2, 10),
+    # One unapproved bot is enough: it is kicked and the adder stripped (no ban).
+    A.bot_add: ("botAdd", "Bot addition", 1, 300),
+    A.integration_create: ("integrationCreate", "Integration addition", 1, 300),
+    A.guild_update: ("guildUpdate", "Server settings update", 3, 60),
     # Role grants only count when the role is dangerous (see handle_audit_entry); 1 = act on the first one
     A.member_role_update: ("dangerousRoleAssign", "Dangerous role assignment", 1, 300),
 }
@@ -2216,6 +2254,8 @@ def _find_data_channel(guild: discord.Guild) -> Optional[discord.TextChannel]:
             return ch
     for ch in guild.text_channels:
         if ch.topic and MARKER in ch.topic:
+            if ch.permissions_for(guild.default_role).view_channel:
+                continue  # marker in a public channel = spoof or misconfiguration, never trust it
             _data_chan[guild.id] = ch.id
             return ch
     return None
@@ -2246,6 +2286,9 @@ async def _create_data_channel(guild: discord.Guild) -> Optional[discord.TextCha
         return None
 
 
+_load_failed = set()  # guilds whose stored data could not be read: never overwrite it with defaults
+
+
 async def _legacy_load(guild_id: int) -> dict:
     if guild_id in _cache:
         return _cache[guild_id]
@@ -2260,11 +2303,18 @@ async def _legacy_load(guild_id: int) -> dict:
                 att = (discord.utils.get(msg.attachments, filename=DATA_FILENAME)
                        or discord.utils.get(msg.attachments, filename=LEGACY_DATA_FILENAME))
                 if att:
-                    data.update(from_py(await att.read()))
+                    saved = from_py(await att.read())
+                    if not isinstance(saved, dict):
+                        raise ValueError("stored data is not a dict")
+                    data.update(saved)
                     _data_msg[guild_id] = msg.id
                     break
         except (discord.HTTPException, ValueError) as e:
-            print(f"[STORAGE {guild_id}] Load failed: {e}")
+            # A failed read must not become "empty settings": caching defaults here
+            # would wipe the whitelist/thresholds on the next save.
+            print(f"[STORAGE {guild_id}] Load failed: {e} (saves paused for this guild)")
+            _load_failed.add(guild_id)
+            return data
     _cache[guild_id] = data
     return data
 
@@ -2313,6 +2363,9 @@ async def _load(guild_id: int) -> dict:
 
 
 async def _save(guild_id: int) -> None:
+    if guild_id in _load_failed:
+        print(f"[STORAGE {guild_id}] Save skipped: earlier load failed, refusing to overwrite stored data")
+        return
     if dc_active():
         if guild_id == dc_guild_id:
             return
@@ -2477,6 +2530,36 @@ async def punish_executor(guild: discord.Guild, executor_id: int, ban_user: bool
 # ------------------------------- detector ---------------------------------
 _events = defaultdict(list)
 _triggered = set()
+LONG_WINDOW = 300          # slow-nuke window: staying under the burst limit forever still trips this
+LONG_MULTIPLIER = 3        # ...at this many times the burst threshold inside LONG_WINDOW
+
+
+def _record_event(key: str, now: float, window: int, threshold: int):
+    """Record one destructive event. Returns (count_in_window, tripped).
+    Trips on the burst threshold, or on a slow drip reaching LONG_MULTIPLIER x
+    threshold inside LONG_WINDOW (e.g. 2 bans every 30s never trips 3-in-30s)."""
+    keep = max(window, LONG_WINDOW)
+    recent = [t for t in _events[key] if now - t <= keep]
+    recent.append(now)
+    _events[key] = recent
+    in_window = sum(1 for t in recent if now - t <= window)
+    tripped = in_window >= threshold or len(recent) >= threshold * LONG_MULTIPLIER
+    return in_window, tripped
+
+
+def _perm_names(value) -> set:
+    """Dangerous permission names from a Permissions object or a raw bitfield."""
+    if value is None:
+        return set()
+    perms = value if isinstance(value, discord.Permissions) else discord.Permissions(int(value))
+    return {p for p in DANGEROUS if getattr(perms, p)}
+
+
+def _role_escalation(entry) -> set:
+    """Dangerous permissions a role_update just GAINED (empty if none / not a role update)."""
+    before = _perm_names(getattr(entry.before, "permissions", None))
+    after = _perm_names(getattr(entry.after, "permissions", None))
+    return after - before
 
 
 def is_protected(guild: discord.Guild, user_id: int) -> bool:
@@ -2543,6 +2626,45 @@ async def handle_audit_entry(entry: discord.AuditLogEntry) -> None:
     window = custom.get("windowSeconds", default_window)
 
     revert = None
+    strip_only = entry.action in (A.member_role_update, A.bot_add, A.integration_create)
+    if entry.action == A.role_update and _role_escalation(entry):
+        # Editing an existing role to grant Administrator/manage_* is a one-click nuke:
+        # revert the permissions immediately and treat it like a dangerous role grant.
+        if await is_whitelisted(guild.id, executor_id):
+            return
+        strip_only = True
+        role = guild.get_role(getattr(entry.target, "id", 0) or 0)
+        before_perms = getattr(entry.before, "permissions", None)
+        if role is not None and before_perms is not None and role < guild.me.top_role and not role.managed:
+            async def _revert_role_perms():
+                try:
+                    await role.edit(
+                        permissions=before_perms if isinstance(before_perms, discord.Permissions)
+                        else discord.Permissions(int(before_perms)),
+                        reason="NUKE GUARD: unauthorised dangerous permission grant")
+                    return {"reverted": 1, "revertErrors": []}
+                except discord.HTTPException as e:
+                    return {"reverted": 0, "revertErrors": [f"Role permission revert failed: {e}"]}
+            revert = asyncio.create_task(_revert_role_perms())
+            _bg.add(revert)
+            revert.add_done_callback(_bg.discard)
+        threshold, window = 1, LONG_WINDOW
+    if entry.action in (A.bot_add, A.integration_create):
+        # Kick the just-added bot straight back out (whitelisted adders keep theirs).
+        if await is_whitelisted(guild.id, executor_id):
+            return
+        target_id = getattr(entry.target, "id", None)
+        if target_id and target_id != guild.me.id:
+            async def _kick_added_bot():
+                try:
+                    await guild.kick(discord.Object(id=target_id),
+                                     reason="NUKE GUARD: unapproved bot added")
+                    return {"reverted": 1, "revertErrors": []}
+                except discord.HTTPException as e:
+                    return {"reverted": 0, "revertErrors": [f"Could not kick added bot: {e}"]}
+            revert = asyncio.create_task(_kick_added_bot())
+            _bg.add(revert)
+            revert.add_done_callback(_bg.discard)
     if entry.action == A.member_role_update:
         bad = _dangerous_grants(entry)
         if not bad or await is_whitelisted(guild.id, executor_id):
@@ -2555,10 +2677,9 @@ async def handle_audit_entry(entry: discord.AuditLogEntry) -> None:
 
     now = time.time()
     key = f"{guild.id}:{executor_id}:{key_name}"
-    recent = [t for t in _events[key] if now - t <= window]
-    recent.append(now)
-    _events[key] = recent
-    if len(recent) < threshold:
+    count, tripped = _record_event(key, now, window, threshold)
+    recent = [0] * count  # incident records/logs below report the in-window count
+    if not tripped:
         return
 
     incident_key = f"{key}:{int(now // window)}"
@@ -2577,7 +2698,6 @@ async def handle_audit_entry(entry: discord.AuditLogEntry) -> None:
         )
         return
 
-    strip_only = entry.action == A.member_role_update  # role grabs: strip, no ban
     result = await punish_executor(guild, executor_id, ban_user=not strip_only)
     if revert:
         result.update(await revert)
@@ -2728,7 +2848,15 @@ async def can_manage_whitelist(interaction: discord.Interaction) -> bool:
 
 
 async def reply(interaction: discord.Interaction, text: str) -> None:
-    await interaction.response.send_message(text, ephemeral=True)
+    """Ephemeral reply that also works after a defer (slow storage reads used to
+    blow Discord's 3-second interaction window and fail the whole command)."""
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+    except discord.HTTPException:
+        logging.exception("Slash command reply failed")
 
 
 antinuke = app_commands.Group(
@@ -2744,11 +2872,20 @@ manager = app_commands.Group(
 ACTION_CHOICES = [
     app_commands.Choice(name="Channel delete", value="channelDelete"),
     app_commands.Choice(name="Channel create", value="channelCreate"),
+    app_commands.Choice(name="Channel update", value="channelUpdate"),
+    app_commands.Choice(name="Channel permission overwrite", value="overwriteUpdate"),
     app_commands.Choice(name="Role delete", value="roleDelete"),
     app_commands.Choice(name="Role create", value="roleCreate"),
+    app_commands.Choice(name="Role update", value="roleUpdate"),
     app_commands.Choice(name="Member ban", value="memberBan"),
     app_commands.Choice(name="Member kick", value="memberKick"),
+    app_commands.Choice(name="Member prune", value="memberPrune"),
     app_commands.Choice(name="Webhook create", value="webhookCreate"),
+    app_commands.Choice(name="Webhook delete", value="webhookDelete"),
+    app_commands.Choice(name="Webhook update", value="webhookUpdate"),
+    app_commands.Choice(name="Bot addition", value="botAdd"),
+    app_commands.Choice(name="Integration addition", value="integrationCreate"),
+    app_commands.Choice(name="Server settings update", value="guildUpdate"),
     app_commands.Choice(name="Dangerous role assign", value="dangerousRoleAssign"),
 ]
 
@@ -2877,8 +3014,8 @@ async def an_disable(interaction: discord.Interaction):
 async def an_threshold(
     interaction: discord.Interaction,
     action: app_commands.Choice[str],
-    count: app_commands.Range[int, 2, 30],
-    window_seconds: app_commands.Range[int, 2, 120],
+    count: app_commands.Range[int, 1, 30],
+    window_seconds: app_commands.Range[int, 2, 600],
 ):
     if not is_owner(interaction):
         return await reply(interaction, OWNER_ONLY)
@@ -3010,6 +3147,16 @@ async def mgr_list(interaction: discord.Interaction):
 
 bot.tree.add_command(antinuke)
 bot.tree.add_command(whitelist)
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    """Without this, a failing slash command just shows 'The application did not respond'."""
+    logging.exception("Slash command error", exc_info=error)
+    msg = "❌ Something went wrong running that command. Check the bot logs."
+    if isinstance(error, app_commands.CheckFailure):
+        msg = "❌ You can't use that here."
+    await reply(interaction, msg)
 
 
 @bot.event
@@ -6976,4 +7123,5 @@ async def on_command_error(ctx, error):
     logging.exception("Command error", exc_info=error)
 
 
-bot.run(os.environ["DISCORD_TOKEN"])
+if __name__ == "__main__":
+    bot.run(os.environ["DISCORD_TOKEN"])
