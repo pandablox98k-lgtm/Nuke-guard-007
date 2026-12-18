@@ -115,9 +115,7 @@ QUARANTINE_ROLE_NAME = "Quarantined"
 UNVERIFIED_ROLE_NAME = "Unverified"
 
 FALLBACK_LOG_CHANNEL = "mod-log"  # used until ₹setlog is run
-CONFIG_FILE = "config.py"         # local fallback when no data centre / storage channel is set
-# Private channel (ideally in a separate "database" server) where the bot keeps its settings.
-STORAGE_CHANNEL_ID = os.environ.get("STORAGE_CHANNEL_ID", "").strip()
+CONFIG_FILE = "config.py"         # local fallback when no data centre (DATA_GUILD_ID) is set
 # ----------------------------------------
 
 INVITE_RE = re.compile(
@@ -306,8 +304,6 @@ def load_config() -> dict:
     return {}
 
 
-storage_channel = None   # legacy single storage channel (STORAGE_CHANNEL_ID)
-storage_msgs = {}        # guild_id -> message id (legacy channel)
 saved_cache = {}         # guild_id -> last JSON written (skip unchanged writes)
 save_task = None
 save_dirty = False
@@ -316,7 +312,7 @@ storage_ready = asyncio.Event()
 # ---------------- data centre (a server you own: one channel per guild, named after the guild) ----------------
 # Set it up once with /set data centre (bot owner only, run inside that server). The bot re-discovers it
 # after every restart by a marker in a channel topic, so nothing needs to survive on the host's disk.
-DATA_GUILD_ID = os.environ.get("DATA_GUILD_ID", "").strip()   # optional override
+DATA_GUILD_ID = os.environ.get("DATA_GUILD_ID", "").strip()   # private data guild ID (persistence)
 DC_MARKER = "[DATACENTRE]"
 DC_CATEGORY = "📦 Guild Data"           # older layout: all guild channels lived in categories with this name
 DC_CORE = "◤ DATA CENTRE ◢"              # core category: info channel + global data
@@ -349,6 +345,8 @@ def dc_active() -> bool:
 
 def dc_discover() -> None:
     global dc_guild_id
+    if DATA_GUILD_ID and not DATA_GUILD_ID.isdigit():
+        logging.warning("DATA_GUILD_ID is not a number - ignoring it")
     if DATA_GUILD_ID.isdigit():
         if bot.get_guild(int(DATA_GUILD_ID)):
             dc_guild_id = int(DATA_GUILD_ID)
@@ -735,23 +733,8 @@ async def dc_upgrade_layout() -> None:
         logging.exception("Data centre sort/index failed")
 
 
-async def _legacy_write(gid: str, payload: str) -> None:
-    def make_file():
-        return discord.File(io.BytesIO(payload.encode("utf-8")), filename=f"{gid}.py")
-
-    mid = storage_msgs.get(gid)
-    if mid:
-        try:
-            await storage_channel.get_partial_message(mid).edit(content=f"guild:{gid}", attachments=[make_file()])
-            return
-        except discord.NotFound:
-            pass  # message was deleted: recreate it
-    msg = await storage_channel.send(content=f"guild:{gid}", file=make_file())
-    storage_msgs[gid] = msg.id
-
-
 async def _write_storage():
-    """Write each server's settings to the data centre (or the legacy storage channel)."""
+    """Write each server's settings to the data centre (DATA_GUILD_ID private guild)."""
     global save_dirty
     while save_dirty:
         await asyncio.sleep(1)  # batch bursts of changes (e.g. during a lockdown)
@@ -764,10 +747,7 @@ async def _write_storage():
             if saved_cache.get(gid) == payload:
                 continue
             try:
-                if dc_active():
-                    await dc_write(int(gid), CFG_DC_FILE, payload)
-                else:
-                    await _legacy_write(gid, payload)
+                await dc_write(int(gid), CFG_DC_FILE, payload)
                 saved_cache[gid] = payload
             except Exception:
                 logging.exception("Storage save failed for guild %s (retrying in 30s)", gid)
@@ -790,9 +770,9 @@ async def _write_storage():
 
 
 def save_config():
-    """Persist settings: data centre / storage channel if available, otherwise config.py."""
+    """Persist settings: data centre if available, otherwise local config.py."""
     global save_task, save_dirty
-    if dc_active() or storage_channel:
+    if dc_active():
         save_dirty = True
         if save_task is None or save_task.done():
             save_task = asyncio.get_running_loop().create_task(_write_storage())
@@ -804,13 +784,14 @@ def save_config():
 
 
 async def init_storage():
-    """Find the data centre and load saved settings (fails loudly rather than risk overwriting data)."""
-    global storage_channel
+    """Find the data centre (DATA_GUILD_ID / marker discovery) and load saved settings.
+
+    Persistence path: a private data guild. Set DATA_GUILD_ID to that guild's ID
+    (the bot must be a member); sectors/channels are created automatically on
+    first save. Without it, settings fall back to local config.py, which does
+    not survive redeploys on ephemeral hosts such as Render's free tier.
+    """
     dc_discover()
-    if STORAGE_CHANNEL_ID:
-        storage_channel = await bot.fetch_channel(int(STORAGE_CHANNEL_ID)) if STORAGE_CHANNEL_ID.isdigit() else None
-        if STORAGE_CHANNEL_ID and not STORAGE_CHANNEL_ID.isdigit():
-            logging.warning("STORAGE_CHANNEL_ID is not a number - ignoring it")
     loaded = 0
     if dc_active():
         for ch in dc_guild().text_channels:
@@ -827,32 +808,13 @@ async def init_storage():
                 saved_cache[gid] = to_py(data)
                 loaded += 1
         logging.info("Data centre: %s (%s server config(s) loaded)", dc_guild().name, loaded)
-    if storage_channel:  # legacy storage: still read (migration), data centre wins on conflicts
-        async for m in storage_channel.history(limit=None, oldest_first=True):
-            if m.author.id != bot.user.id or not m.content.startswith("guild:") or not m.attachments:
-                continue
-            gid = m.content[len("guild:"):].strip()
-            storage_msgs[gid] = m.id
-            if dc_active() and gid in cfg:
-                continue
-            try:
-                data = from_py(await m.attachments[0].read())
-            except Exception:
-                logging.exception("Could not read storage message %s", m.id)
-                continue
-            cfg[gid] = data
-            if not dc_active():
-                saved_cache[gid] = to_py(data)
-            loaded += 1
-        if dc_active():
-            save_config()  # copy anything found only in the legacy channel into the data centre
-    if not dc_active() and not storage_channel:
-        logging.warning("No data centre set - using local config.py (lost on hosts with a wiped disk). "
-                        "Run /set data centre inside your data server.")
+    else:
+        logging.warning("No data centre active - using local config.py (lost on hosts with a wiped disk). "
+                        "Set DATA_GUILD_ID to a private data server the bot is in, "
+                        "or run /set data centre inside that server.")
     logging.info("Loaded settings for %s server(s)", loaded)
     if dc_active():  # move older-layout channels into their server's category + refresh the live views
         asyncio.get_running_loop().create_task(dc_upgrade_layout())
-
 
 cfg = load_config()
 
@@ -1201,9 +1163,10 @@ async def start_web_server():
     dashboard.setup(app, bot, globals())
     runner = web.AppRunner(app)
     await runner.setup()
-    if os.environ.get("RENDER") and not os.environ.get("STORAGE_CHANNEL_ID"):
+    if os.environ.get("RENDER") and not os.environ.get("DATA_GUILD_ID", "").strip():
         logging.warning("Render free tier filesystem is ephemeral: local config.py will reset on redeploy/restart. "
-                        "Set STORAGE_CHANNEL_ID (or DATA_GUILD_ID) so settings persist in Discord, and keep secrets in env vars.")
+                        "Set DATA_GUILD_ID to a private data server the bot is in so settings persist in Discord, "
+                        "and keep secrets in env vars.")
     port = _env_int("PORT", 10000) or 10000
     await web.TCPSite(runner, "0.0.0.0", port).start()
     logging.info("Health server listening on port %s", port)

@@ -106,5 +106,52 @@ class Durations(unittest.TestCase):
         self.assertEqual(bot_mod.parse_duration("no number"), (None, "no number"))
 
 
+class DataCentreDiscovery(unittest.TestCase):
+    """Persistence is DATA_GUILD_ID / data-centre discovery only (no storage channel env)."""
+
+    def setUp(self):
+        self._saved = (bot_mod.bot, bot_mod.DATA_GUILD_ID, bot_mod.BOT_OWNER_ID, bot_mod.dc_guild_id)
+
+    def tearDown(self):
+        bot_mod.bot, bot_mod.DATA_GUILD_ID, bot_mod.BOT_OWNER_ID, bot_mod.dc_guild_id = self._saved
+
+    def test_no_storage_channel_env(self):
+        self.assertFalse(hasattr(bot_mod, "STORAGE_CHANNEL_ID"))
+        self.assertFalse(hasattr(bot_mod, "storage_channel"))
+
+    def test_data_guild_id_is_primary(self):
+        data_guild = SimpleNamespace(id=222, owner_id=999, text_channels=[])
+        other = SimpleNamespace(id=111, owner_id=999,
+                                text_channels=[SimpleNamespace(topic="[DATACENTRE] info")])
+        bot_mod.bot = SimpleNamespace(guilds=[other, data_guild],
+                                      get_guild=lambda gid: data_guild if gid == 222 else None)
+        bot_mod.DATA_GUILD_ID = "222"
+        bot_mod.BOT_OWNER_ID = 999
+        bot_mod.dc_guild_id = None
+        bot_mod.dc_discover()
+        self.assertEqual(bot_mod.dc_guild_id, 222)
+        self.assertTrue(bot_mod.dc_active())
+
+    def test_marker_discovery_still_works_without_env(self):
+        owned = SimpleNamespace(id=333, owner_id=999,
+                                text_channels=[SimpleNamespace(topic="[DATACENTRE] info")])
+        bot_mod.bot = SimpleNamespace(guilds=[owned], get_guild=lambda gid: owned if gid == 333 else None)
+        bot_mod.DATA_GUILD_ID = ""
+        bot_mod.BOT_OWNER_ID = 999
+        bot_mod.dc_guild_id = None
+        bot_mod.dc_discover()
+        self.assertEqual(bot_mod.dc_guild_id, 333)
+
+    def test_invalid_data_guild_id_falls_back_to_marker(self):
+        owned = SimpleNamespace(id=444, owner_id=999,
+                                text_channels=[SimpleNamespace(topic="[DATACENTRE] info")])
+        bot_mod.bot = SimpleNamespace(guilds=[owned], get_guild=lambda gid: None)
+        bot_mod.DATA_GUILD_ID = "not-a-number"
+        bot_mod.BOT_OWNER_ID = 999
+        bot_mod.dc_guild_id = None
+        bot_mod.dc_discover()
+        self.assertEqual(bot_mod.dc_guild_id, 444)
+
+
 if __name__ == "__main__":
     unittest.main()

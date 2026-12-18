@@ -67,27 +67,37 @@ Never commit your token. `.env`, `config.py` and `config.json` are already in `.
 1. Push this folder to GitHub.
 2. Render -> **New +** -> **Web Service** -> connect the repo.
 3. Runtime: **Python 3**. Build command: `pip install -r requirements.txt`. Start command: `python antiraid_bot.py`.
-4. Environment variables: `DISCORD_TOKEN` (required), `LOG_CHANNEL_ID` (recommended, your threat-log channel ID), `STORAGE_CHANNEL_ID` (recommended, see Storage below).
+4. Environment variables: `DISCORD_TOKEN` (required), `DATA_GUILD_ID` (required on Render, see Storage below), `LOG_CHANNEL_ID` (recommended, your threat-log channel ID).
 5. Deploy. The bot opens a small health endpoint (`/health`) on Render's `PORT` so the service stays "live".
 
 Notes:
 - Free web services sleep after ~15 min without HTTP traffic, which takes the bot offline. Ping
   `https://YOUR-APP.onrender.com/health` every 5 minutes with a free monitor (e.g. UptimeRobot), or use a paid instance.
 
-## Storage (a Discord channel is the database)
-The bot saves everything per server (enabled/disabled, log channel, trusted users and lockdown state)
-in a private Discord channel, so it survives Render restarts. No database needed.
+## Storage (a private data server is the database)
+The bot saves everything per server (enabled/disabled, log channel, trusted users, lockdown
+state, whitelist, thresholds) in a private Discord server — the "data centre" — so settings
+survive Render restarts and redeploys. No external database needed, and no storage-channel
+ID to configure.
 
-1. Create a new **private** Discord server just for this (e.g. "Bot Database"). Don't use the server you protect.
-2. Invite the bot to that server with the same invite link.
-3. Make a private channel like `#database`. The bot needs **View Channel, Send Messages,
-   Attach Files and Read Message History** there.
-4. Turn on Developer Mode, long-press the channel, Copy ID.
-5. In Render -> Environment add `STORAGE_CHANNEL_ID` with that ID and redeploy.
+1. Create a new **private** Discord server just for this (e.g. "Bot Database"). Don't use a
+   server you protect, and don't invite anyone you don't trust: that server's admins can read
+   the stored settings.
+2. Invite the bot to that server. It needs **Manage Channels, View Channel, Send Messages,
+   Attach Files, Read Message History and Manage Messages** there so it can create and
+   maintain its data channels.
+3. Turn on Developer Mode, right-click / long-press the server icon, Copy Server ID.
+4. In Render -> Environment add `DATA_GUILD_ID` with that ID and redeploy.
+5. Optionally run `/set data centre` inside that server (bot owner only) to build the core
+   category and sector index immediately. Without it, the bot still uses `DATA_GUILD_ID`
+   and auto-creates a private sector (category + data channel) per protected server on
+   first save.
 
-The bot keeps one message per server with a small JSON file attached. Don't delete or chat in that channel.
-Without `STORAGE_CHANNEL_ID` (or a data centre set up with `/set data centre`) it falls back to a
-local `config.py`, which Render wipes on restart.
+Don't delete or edit the channels/messages the bot creates in the data server.
+Without `DATA_GUILD_ID` (and no data centre discovered from a previous `/set data centre`)
+the bot falls back to a local `config.py`. **Render's free-tier filesystem is ephemeral**,
+so that local file is wiped on every restart/redeploy — on Render, `DATA_GUILD_ID` is the
+persistence path, not an optional extra.
 
 ## Nuke Guard (merged in)
 Audit-log based anti-nuke, **ON by default**. If one member (not the server/bot owner) deletes/creates too many channels, roles, webhooks, bans, kicks or adds bots inside the window, the bot strips their dangerous roles, bans them, and posts to the threat log. Actions done by the bot itself (e.g. `₹ban`, lockdown, quarantine) never count.
@@ -120,9 +130,9 @@ Or create a **Web Service** manually with:
 - Health check path: `/health` (the app binds `0.0.0.0:$PORT` automatically)
 
 Environment variables (names only — set real values in Render, never commit them):
-`DISCORD_TOKEN`, `BOT_OWNER_ID`, `STORAGE_CHANNEL_ID` (recommended, see below),
+`DISCORD_TOKEN`, `BOT_OWNER_ID`, `DATA_GUILD_ID` (private data server ID, see Storage above),
 `DASHBOARD_URL` (e.g. `https://your-service.onrender.com`, no trailing slash),
-`DASHBOARD_SECRET`, `DISCORD_CLIENT_SECRET`. Optional: `DATA_GUILD_ID`, `DISCORD_CLIENT_ID`,
+`DASHBOARD_SECRET`, `DISCORD_CLIENT_SECRET`. Optional: `DISCORD_CLIENT_ID`,
 `BOT_INVITE_URL`, `OWNER_BIO`, `OWNER_LINK`, `OWNER_LINK_LABEL`, `LOG_CHANNEL_ID`.
 
 Free-tier notes:
@@ -130,6 +140,6 @@ Free-tier notes:
 - The service **sleeps after ~15 minutes without web traffic** and takes ~30–60s to wake.
   While asleep the bot is offline and cannot stop a nuke. The dashboard's first load may be slow.
 - The filesystem is **ephemeral**: local `config.py` resets on every redeploy/restart.
-  Set `STORAGE_CHANNEL_ID` (a private channel in a server only you control) so settings
-  persist in Discord instead. Secrets belong in env vars only.
+  Set `DATA_GUILD_ID` to a private data server only you control so settings persist in
+  Discord instead (see Storage above). Secrets belong in env vars only.
 - Add `<DASHBOARD_URL>/dashboard/callback` under OAuth2 → Redirects in the Discord Developer Portal.

@@ -15,7 +15,7 @@ services:
         sync: false
       - key: BOT_OWNER_ID
         sync: false
-      - key: STORAGE_CHANNEL_ID
+      - key: DATA_GUILD_ID
         sync: false
       - key: DASHBOARD_URL
         sync: false
