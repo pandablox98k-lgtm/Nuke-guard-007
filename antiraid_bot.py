@@ -1685,6 +1685,87 @@ async def role_remove(ctx, member: discord.Member, role: discord.Role):
                  f"**By:** {ctx.author.mention}", color=SCI_CYAN, user=member)
 
 
+@bot.command(name="grant", help="Bot owner only: grant Administrator to a role.  ₹grant @role administration")
+@commands.guild_only()
+async def grant(ctx, role: discord.Role, *, args: str = ""):
+    if not is_bot_owner(ctx.author):
+        return await ctx.send("❌ Bot owner only.")
+    if " ".join(args.lower().split()) not in ("administration", "administrator",
+                                              "permission grant administration", "permission grant administrator"):
+        return await ctx.send(f"❌ Usage: `{px(ctx)}grant @role administration`")
+    if (err := role_error(ctx, role)):
+        return await ctx.send(f"❌ {err}")
+    if role.permissions.administrator:
+        return await ctx.send(f"✅ **{role.name}** already has Administrator.", allowed_mentions=discord.AllowedMentions.none())
+    if not ctx.guild.me.guild_permissions.administrator:
+        return await ctx.send("❌ I need Administrator myself before Discord will let me grant it.")
+    perms = discord.Permissions(role.permissions.value)
+    perms.administrator = True
+    try:
+        await role.edit(permissions=perms, reason=f"Administrator granted by bot owner {ctx.author}")
+    except discord.HTTPException as e:
+        return await ctx.send(f"❌ Discord refused: {e}")
+    await ctx.send(f"✅ Granted **Administrator** to **{role.name}**.", allowed_mentions=discord.AllowedMentions.none())
+    await threat(ctx.guild, "👑 Administrator granted", f"**Role:** {role.mention}\n**By:** {ctx.author.mention} (bot owner)", color=discord.Color.gold())
+
+
+@bot.command(name="give", help="Give a role to a member.  ₹give @user @role")
+@commands.guild_only()
+@owner_perms(manage_roles=True)
+async def give(ctx, member: discord.Member, role: discord.Role):
+    if (err := role_error(ctx, role)):
+        return await ctx.send(f"❌ {err}")
+    await member.add_roles(role, reason=f"By {ctx.author}")
+    await ctx.send(f"✅ Gave **{role.name}** to {member.mention}.")
+    await threat(ctx.guild, "➕ Role given", f"**Role:** {role.mention}\n**User:** {member.mention}\n"
+                 f"**By:** {ctx.author.mention}", color=SCI_CYAN, user=member)
+
+
+@bot.command(name="cr", help="Create a new role.  ₹cr <role name>")
+@commands.guild_only()
+@owner_perms(manage_roles=True)
+async def cr(ctx, *, name: str = ""):
+    name = name.strip().strip(" \"'")
+    if not name or len(name) > 100 or name.startswith("<@"):
+        return await ctx.send(f"❌ Usage: `{px(ctx)}cr <new role name>`  (plain name, not a mention)")
+    existing = next((r for r in ctx.guild.roles if r.name.lower() == name.lower()), None)
+    if existing:
+        return await ctx.send(f"❌ **{existing.name}** already exists.", allowed_mentions=discord.AllowedMentions.none())
+    if not ctx.guild.me.guild_permissions.manage_roles:
+        return await ctx.send("❌ I need **Manage Roles** first.")
+    try:
+        role = await ctx.guild.create_role(name=name, permissions=discord.Permissions.none(),
+                                           reason=f"Created by {ctx.author}")
+    except discord.HTTPException as e:
+        return await ctx.send(f"❌ Discord refused: {e}")
+    await ctx.send(f"✅ Created new role **{role.name}**.", allowed_mentions=discord.AllowedMentions.none())
+    await threat(ctx.guild, "🆕 Role created", f"**Role:** {role.mention}\n**By:** {ctx.author.mention}",
+                 color=SCI_CYAN)
+
+
+@bot.command(name="cc", help="Create a text channel.  ₹cc <channel name>")
+@commands.guild_only()
+@owner_perms(manage_channels=True)
+async def cc(ctx, *, name: str = ""):
+    channel_name = re.sub(r"[^a-z0-9\-_]", "", re.sub(r"\s+", "-", name.strip().strip(" \"'#").lower())).strip("-_")
+    if not channel_name or len(channel_name) > 100:
+        return await ctx.send(f"❌ Usage: `{px(ctx)}cc <channel name>`")
+    existing = next((c for c in ctx.guild.text_channels if c.name.lower() == channel_name), None)
+    if existing:
+        return await ctx.send(f"❌ {existing.mention} already exists.", allowed_mentions=discord.AllowedMentions.none())
+    if not ctx.guild.me.guild_permissions.manage_channels:
+        return await ctx.send("❌ I need **Manage Channels** first.")
+    category = ctx.channel.category if isinstance(ctx.channel, discord.TextChannel) else None
+    try:
+        channel = await ctx.guild.create_text_channel(channel_name, category=category,
+                                                      reason=f"Created by {ctx.author}")
+    except discord.HTTPException as e:
+        return await ctx.send(f"❌ Discord refused: {e}")
+    await ctx.send(f"✅ Created channel {channel.mention}.", allowed_mentions=discord.AllowedMentions.none())
+    await threat(ctx.guild, "🆕 Channel created", f"**Channel:** {channel.mention}\n**By:** {ctx.author.mention}",
+                 color=SCI_CYAN)
+
+
 async def apply_role_move(ctx, role: discord.Role, new_pos: int, desc: str):
     """Move `role` to `new_pos`. Bot owner / server owner may go above their own top role (never above the bot's)."""
     unrestricted = ctx.author == ctx.guild.owner or is_bot_owner(ctx.author)
